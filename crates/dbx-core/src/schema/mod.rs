@@ -793,6 +793,7 @@ async fn list_databases_once(state: &AppState, connection_id: &str) -> Result<Ve
         }
         PoolKind::Sqlite(p) => db::sqlite::list_databases(p).await,
         PoolKind::Rqlite(client) => db::rqlite_driver::list_databases(client).await,
+        PoolKind::Tibero(client) => db::tibero::list_databases(client).await,
         PoolKind::Turso(client) => db::turso_driver::list_databases(client).await,
         PoolKind::HBase(client) => db::hbase_driver::list_namespaces(client).await,
         #[cfg(feature = "duckdb-sidecar")]
@@ -3357,6 +3358,9 @@ async fn list_tables_once(
             .await
             .map(|tables| filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter)),
         PoolKind::Rqlite(client) => db::rqlite_driver::list_tables(client, schema)
+            .await
+            .map(|tables| filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter)),
+        PoolKind::Tibero(client) => db::tibero::list_tables(client, schema, filter)
             .await
             .map(|tables| filter_table_infos(tables, filter, limit, offset, object_types, table_name_filter)),
         PoolKind::Turso(client) => db::turso_driver::list_tables(client, schema)
@@ -10704,6 +10708,9 @@ async fn get_columns_core_for_session_inner_with_pool(
             PoolKind::Rqlite(client) => {
                 db::rqlite_driver::get_columns(client, schema, table).await.map(deduplicate_column_infos)
             }
+            PoolKind::Tibero(client) => {
+                db::tibero::get_columns(client, schema, table).await.map(deduplicate_column_infos)
+            }
             PoolKind::Turso(client) => {
                 db::turso_driver::get_columns(client, schema, table).await.map(deduplicate_column_infos)
             }
@@ -10993,6 +11000,7 @@ async fn list_indexes_core_for_session(
             PoolKind::Postgres(p) => db::postgres::list_indexes(p, schema, table).await,
             PoolKind::Sqlite(p) => db::sqlite::list_indexes(p, schema, table).await,
             PoolKind::Rqlite(client) => db::rqlite_driver::list_indexes(client, schema, table).await,
+            PoolKind::Tibero(client) => db::tibero::list_indexes(client, schema, table).await,
             PoolKind::Turso(client) => db::turso_driver::list_indexes(client, schema, table).await,
             PoolKind::MongoDb(client) => db::mongo_driver::list_indexes(client, database, table).await,
             PoolKind::CloudflareD1(client) => db::cloudflare_d1_driver::list_indexes(client, schema, table).await,
@@ -11151,6 +11159,7 @@ async fn list_foreign_keys_core_for_session(
             PoolKind::Postgres(p) => db::postgres::list_foreign_keys(p, schema, table).await,
             PoolKind::Sqlite(p) => db::sqlite::list_foreign_keys(p, schema, table).await,
             PoolKind::Rqlite(client) => db::rqlite_driver::list_foreign_keys(client, schema, table).await,
+            PoolKind::Tibero(client) => db::tibero::list_foreign_keys(client, schema, table).await,
             PoolKind::Turso(client) => db::turso_driver::list_foreign_keys(client, schema, table).await,
             PoolKind::CloudflareD1(client) => db::cloudflare_d1_driver::list_foreign_keys(client, schema, table).await,
             _ => Ok(vec![]),
@@ -11235,6 +11244,7 @@ pub async fn list_triggers_core_with_options(
             PoolKind::Postgres(p) => db::postgres::list_triggers(p, schema, table).await,
             PoolKind::Sqlite(p) => db::sqlite::list_triggers(p, schema, table).await,
             PoolKind::Rqlite(client) => db::rqlite_driver::list_triggers(client, schema, table).await,
+            PoolKind::Tibero(client) => db::tibero::list_triggers(client, schema, table).await,
             PoolKind::Turso(client) => db::turso_driver::list_triggers(client, schema, table).await,
             PoolKind::CloudflareD1(client) => db::cloudflare_d1_driver::list_triggers(client, schema, table).await,
             _ => Ok(vec![]),
@@ -12864,6 +12874,7 @@ async fn get_table_ddl_once(
         }
         PoolKind::Sqlite(p) => sqlite_ddl(p, schema, table).await,
         PoolKind::Rqlite(client) => db::rqlite_driver::table_ddl(client, table).await,
+        PoolKind::Tibero(client) => db::tibero::get_object_source(client, schema, table, "TABLE").await,
         PoolKind::Turso(client) => db::turso_driver::table_ddl(client, table).await,
         PoolKind::CloudflareD1(client) => db::cloudflare_d1_driver::table_ddl(client, table).await,
         PoolKind::InfluxDb(client) => db::influxdb_driver::table_ddl(client, database, table).await,
@@ -15199,6 +15210,24 @@ async fn get_object_source_once(
                 }
                 PoolKind::Rqlite(client) => {
                     return db::rqlite_driver::object_source(client, name, &object_type).await;
+                }
+                PoolKind::Tibero(client) => {
+                    let kind = match object_type {
+                        db::ObjectSourceKind::View => "VIEW",
+                        db::ObjectSourceKind::MaterializedView => "MATERIALIZED VIEW",
+                        db::ObjectSourceKind::Procedure => "PROCEDURE",
+                        db::ObjectSourceKind::Function => "FUNCTION",
+                        db::ObjectSourceKind::Trigger => "TRIGGER",
+                        db::ObjectSourceKind::Event => "EVENT",
+                        db::ObjectSourceKind::Sequence => "SEQUENCE",
+                        db::ObjectSourceKind::Synonym => "SYNONYM",
+                        db::ObjectSourceKind::Job => "JOB",
+                        db::ObjectSourceKind::Package => "PACKAGE",
+                        db::ObjectSourceKind::PackageBody => "PACKAGE BODY",
+                        db::ObjectSourceKind::Type => "TYPE",
+                        db::ObjectSourceKind::TypeBody => "TYPE BODY",
+                    };
+                    db::tibero::get_object_source(client, schema, name, kind).await?
                 }
                 PoolKind::Turso(client) => {
                     return db::turso_driver::object_source(client, name, &object_type).await;
