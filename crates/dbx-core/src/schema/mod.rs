@@ -8704,6 +8704,12 @@ pub(crate) fn is_native_mysql_browser_config(config: &ConnectionConfig) -> bool 
 /// TDSQL uses `SHOW FULL TABLES` for logical table listing (so it stays off
 /// `is_native_mysql_browser_config`), but still exposes MySQL-compatible
 /// `information_schema.PARTITIONS` metadata.
+fn supports_mysql_check_constraints(config: &ConnectionConfig) -> bool {
+    is_native_mysql_browser_config(config)
+        || (config.db_type == DatabaseType::Mysql
+            && config.driver_profile.as_deref().is_some_and(|profile| profile.trim().eq_ignore_ascii_case("mariadb")))
+}
+
 fn supports_mysql_table_partitions(config: &ConnectionConfig) -> bool {
     is_native_mysql_browser_config(config)
         || (db::tdsql_mysql::is_config(config)
@@ -11298,6 +11304,13 @@ pub async fn list_constraints_core(
                 db::postgres::list_opengauss_constraints(p, schema, table).await
             }
             PoolKind::Postgres(p) => db::postgres::list_constraints(p, schema, table).await,
+            PoolKind::Tibero(client) => db::tibero::list_constraints(client, schema, table).await,
+            // The checks only: MySQL has no other constraint that its indexes and keys do not show.
+            PoolKind::Mysql(pool, MysqlMode::Normal)
+                if db_config.as_ref().is_some_and(supports_mysql_check_constraints) =>
+            {
+                db::mysql::list_check_constraints(pool, mysql_table_metadata_catalog(database, schema), table).await
+            }
             _ => Ok(vec![]),
         }
     })
