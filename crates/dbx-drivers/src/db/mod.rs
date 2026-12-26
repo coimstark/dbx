@@ -47,6 +47,7 @@ pub use dbx_platform::ssh_prompt;
 pub mod ssh_proxy_command;
 pub mod ssh_tunnel;
 pub use dbx_driver_mysql::starrocks;
+pub use dbx_driver_mysql::table_triggers as mysql_table_triggers;
 pub use dbx_driver_mysql::tidb;
 pub use dbx_driver_tibero as tibero;
 pub use dbx_sql_core::tdsql_mysql;

@@ -66,7 +66,7 @@ pub fn sql_may_change_object_metadata(sql: &str, db_type: Option<DatabaseType>) 
     })
 }
 
-pub(super) async fn invalidate_for_statements(
+pub(crate) async fn invalidate_for_statements(
     storage: &Storage,
     connection_id: &str,
     statements: &[String],

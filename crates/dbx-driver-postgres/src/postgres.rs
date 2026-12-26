@@ -44,7 +44,7 @@ use crate::types::{
     CustomTypeKind, CustomTypeMember, CustomTypeProperties, DatabaseInfo, DatabaseStorageInfo, EventTriggerInfo,
     ExtensionInfo, ForeignKeyInfo, FunctionInfo, IndexInfo, ObjectInfo, ObjectStatistics, OwnerInfo, PgPartitionBound,
     PgPartitionKind, PgPartitionNode, PgTablePartitioning, QueryMessage, QueryResult, RuleInfo, SchemaInfo,
-    SequenceInfo, SpatialColumnBuilder, TableInfo, TriggerInfo,
+    SequenceInfo, SpatialColumnBuilder, TableInfo, TableTrigger, TriggerInfo,
 };
 
 pub const GAUSSDB_COMPATIBILITY_SQL: &str =
@@ -12286,6 +12286,72 @@ pub async fn list_triggers(pool: &Pool, schema: &str, table: &str) -> Result<Vec
             statement: None,
         })
         .collect())
+}
+
+/// Every trigger of a table, with all that a new definition has to bring back.
+pub async fn list_table_triggers(pool: &Pool, schema: &str, table: &str) -> Result<Vec<TableTrigger>, String> {
+    let client = checkout_postgres_client(pool, None, super::connection_timeout()).await?;
+    let client = &EncodingClient::new(&client);
+    let sql = postgres_table_triggers_sql(postgres_trigger_has_tgparentid(client).await?);
+    let rows = postgres_query_cached(client, &sql, &[&schema, &table]).await.map_err(pg_error_to_string_plain)?;
+    let text = |row: &_, index| Some(pg_row_try_string(row, index)).filter(|value| !value.is_empty());
+
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let firing = pg_row_try_string(row, 4);
+            TableTrigger {
+                name: pg_row_try_string(row, 0),
+                source: pg_row_try_string(row, 1),
+                timing: pg_row_try_string(row, 2),
+                event: pg_row_try_string(row, 3),
+                enabled: Some(firing != "D"),
+                firing: Some(firing),
+                comment: text(row, 5),
+                extensions: pg_row_try_string(row, 6).lines().map(str::to_string).collect(),
+                fixed: text(row, 7),
+                ..Default::default()
+            }
+        })
+        .collect())
+}
+
+fn postgres_table_triggers_sql(has_tgparentid: bool) -> String {
+    let fixed = if has_tgparentid {
+        "CASE WHEN t.tgparentid <> 0 THEN 'it belongs to a trigger of the partitioned table; change that one.' \
+              WHEN EXISTS ( \
+                WITH RECURSIVE copies AS ( \
+                  SELECT k.oid, k.tgenabled FROM pg_catalog.pg_trigger k WHERE k.tgparentid = t.oid \
+                  UNION ALL \
+                  SELECT k.oid, k.tgenabled FROM pg_catalog.pg_trigger k JOIN copies ON k.tgparentid = copies.oid) \
+                SELECT 1 FROM copies WHERE copies.tgenabled <> t.tgenabled \
+                   OR pg_catalog.obj_description(copies.oid, 'pg_trigger') IS NOT NULL) \
+              THEN 'a partition has its own state or comment for it.' ELSE '' END"
+    } else {
+        "CASE WHEN c.relkind = 'p' THEN 'this server does not tell how the partitions differ.' ELSE '' END"
+    };
+    // An empty search path makes the definition name every schema, so it means the same in another session.
+    format!(
+        "SELECT t.tgname::text, \
+                CASE WHEN pg_catalog.set_config('search_path', '', true) IS NOT NULL \
+                     THEN pg_catalog.pg_get_triggerdef(t.oid, false) END, \
+                CASE WHEN t.tgtype & 64 <> 0 THEN 'INSTEAD OF' WHEN t.tgtype & 2 <> 0 THEN 'BEFORE' ELSE 'AFTER' END, \
+                pg_catalog.concat_ws(' OR ', CASE WHEN t.tgtype & 4 <> 0 THEN 'INSERT' END, \
+                     CASE WHEN t.tgtype & 8 <> 0 THEN 'DELETE' END, CASE WHEN t.tgtype & 16 <> 0 THEN 'UPDATE' END, \
+                     CASE WHEN t.tgtype & 32 <> 0 THEN 'TRUNCATE' END), \
+                t.tgenabled::text, \
+                COALESCE(pg_catalog.obj_description(t.oid, 'pg_trigger'), ''), \
+                COALESCE((SELECT pg_catalog.string_agg(pg_catalog.quote_ident(e.extname), E'\\n' ORDER BY e.extname) \
+                          FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+                          WHERE d.classid = 'pg_catalog.pg_trigger'::regclass AND d.objid = t.oid \
+                            AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'x'), ''), \
+                {fixed} \
+         FROM pg_catalog.pg_trigger t \
+         JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal \
+         ORDER BY t.tgname, t.oid"
+    )
 }
 
 // A trigger declared on a partitioned table is automatically cloned onto each

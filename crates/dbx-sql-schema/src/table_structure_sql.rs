@@ -26,6 +26,7 @@ mod postgres_foreign_table;
 mod starrocks_layout;
 mod starrocks_partition;
 mod transwarp;
+mod trigger_changes;
 mod triggers;
 pub(crate) use triggers::oracle_snapshot_trigger_source;
 mod types;
@@ -44,6 +45,7 @@ pub use create_table::{
 pub use mysql_table_charset::{build_mysql_table_charset_change_sql, MysqlTableCharsetChange};
 pub use owner::build_table_owner_change_sql;
 pub use partitions::{build_create_partitioned_table_sql, build_table_partition_operation_sql};
+pub use trigger_changes::{build_trigger_change, TriggerChange, TriggerChangePlan};
 pub use types::*;
 
 pub use column_alter::{

@@ -1035,6 +1035,76 @@ pub struct TriggerInfo {
     pub oracle_metadata: Option<OracleTriggerMetadata>,
 }
 
+/// A trigger with everything that has to survive when it is created again.
+///
+/// `TriggerInfo` is the summary that lists show; this is what an editor works on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TableTrigger {
+    pub name: String,
+    pub timing: String,
+    pub event: String,
+    /// The statement that runs on MySQL, the complete `CREATE TRIGGER` on PostgreSQL.
+    pub source: String,
+    pub enabled: Option<bool>,
+    /// `pg_trigger.tgenabled`: `O`, `D`, `R` or `A`.
+    pub firing: Option<String>,
+    pub comment: Option<String>,
+    /// Extensions that the trigger depends on, quoted where needed.
+    pub extensions: Vec<String>,
+    /// The account as the catalog has it, `user@host`.
+    pub definer: Option<String>,
+    pub sql_mode: Option<String>,
+    pub character_set_client: Option<String>,
+    pub collation_connection: Option<String>,
+    /// The triggers that run just before and after this one, for the same event and timing.
+    pub follows: Option<String>,
+    pub precedes: Option<String>,
+    /// Why this trigger cannot be created again without a loss.
+    pub fixed: Option<String>,
+}
+
+impl TableTrigger {
+    /// Whether nobody changed the trigger itself. Its place among others follows from them.
+    pub fn is_same_apart_from_order(&self, other: &Self) -> bool {
+        let unordered = |trigger: &Self| Self { follows: None, precedes: None, ..trigger.clone() };
+        unordered(self) == unordered(other)
+    }
+}
+
+/// How a MySQL trigger is replaced on one connection that holds a write lock on its table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerReplacement {
+    pub target: TableTrigger,
+    /// Gives the session the settings that the trigger was created with.
+    pub session: Vec<String>,
+    pub lock: String,
+    /// The new trigger under another name, and its removal. A server that refuses it leaves the old one alone.
+    pub probe: Option<(String, String)>,
+    pub drop_old: String,
+    pub create_new: String,
+    pub drop_new: String,
+    pub create_old: String,
+}
+
+impl TriggerReplacement {
+    /// Everything that runs when nothing fails, in order.
+    pub fn statements(&self) -> Vec<String> {
+        let mut all = self.session.clone();
+        all.push(self.lock.clone());
+        match &self.probe {
+            Some((create, drop)) => {
+                all.extend([create.clone(), drop.clone(), self.drop_old.clone(), self.create_new.clone()])
+            }
+            // Another name: the new trigger exists before the old one goes.
+            None => all.extend([self.create_new.clone(), self.drop_old.clone()]),
+        }
+        all.push("UNLOCK TABLES;".to_string());
+        all
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConstraintInfo {
     pub name: String,

@@ -15,4 +15,5 @@ mod mysql_data_charset;
 pub mod ob_oracle;
 pub mod oceanbase_mysql;
 pub mod starrocks;
+pub mod table_triggers;
 pub mod tidb;
