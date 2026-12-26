@@ -2330,6 +2330,18 @@ fn mysql_url_param_value_is_true(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
 }
 
+/// `Some(true)` when an `ssl-mode` also checks the host name, `Some(false)` when it only checks
+/// the authority, `None` for any other parameter or mode.
+fn mysql_verified_tls_mode(part: &str) -> Option<bool> {
+    let (_, mode) =
+        part.split_once('=').filter(|_| url_param_key_is(part, "ssl-mode") || url_param_key_is(part, "sslmode"))?;
+    match mode.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "verify_ca" => Some(false),
+        "verify_identity" | "verify_full" => Some(true),
+        _ => None,
+    }
+}
+
 fn normalize_mysql_url_params(value: &str, force_tls: bool, accept_invalid_certs: bool) -> String {
     let value = value.trim_start_matches('?');
     let mut parts: Vec<String> = value.split('&').filter(|part| !part.is_empty()).map(str::to_string).collect();
@@ -2370,6 +2382,8 @@ fn normalize_mysql_url_params(value: &str, force_tls: bool, accept_invalid_certs
     }
 
     if force_tls {
+        // The mode names both the encryption and the certificate check. The check must survive.
+        let verify = parts.iter().find_map(|part| mysql_verified_tls_mode(part));
         parts.retain(|part| {
             !url_param_key_is(part, "ssl-mode")
                 && !url_param_key_is(part, "sslmode")
@@ -2381,6 +2395,10 @@ fn normalize_mysql_url_params(value: &str, force_tls: bool, accept_invalid_certs
             parts.retain(|part| !url_param_key_is(part, "verify_ca") && !url_param_key_is(part, "verify_identity"));
             parts.push("verify_ca=true".to_string());
             parts.push("verify_identity=true".to_string());
+        } else if let Some(identity) = verify {
+            parts.retain(|part| !url_param_key_is(part, "verify_ca") && !url_param_key_is(part, "verify_identity"));
+            parts.push("verify_ca=true".to_string());
+            parts.push(format!("verify_identity={identity}"));
         } else {
             if accept_invalid_certs && !parts.iter().any(|part| url_param_key_is(part, "verify_ca")) {
                 parts.push("verify_ca=false".to_string());
@@ -4975,6 +4993,26 @@ mod tests {
             config.connection_url(),
             "mysql://root:secret@10.1.2.3:2883/test?require_ssl=true&verify_identity=false&charset=utf8mb4"
         );
+    }
+
+    #[test]
+    fn mysql_tls_switch_keeps_the_requested_certificate_check() {
+        for (mode, identity) in [("verify_ca", false), ("verify_identity", true), ("VERIFY-FULL", true)] {
+            for ssl in [true, false] {
+                let mut config = mysql_config("root", "secret", Some("test"));
+                config.ssl = ssl;
+                config.url_params = Some(format!("verify_identity=false&ssl-mode={mode}"));
+                if !ssl && mode == "VERIFY-FULL" {
+                    continue; // Not a MySQL mode, so it does not switch TLS on by itself.
+                }
+                assert_eq!(
+                    config.connection_url(),
+                    format!(
+                        "mysql://root:secret@10.1.2.3:2883/test?require_ssl=true&verify_ca=true&verify_identity={identity}&charset=utf8mb4"
+                    )
+                );
+            }
+        }
     }
 
     #[test]
