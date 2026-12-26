@@ -2058,7 +2058,8 @@ fn redis_url_params_enable_insecure(params: Option<&str>) -> bool {
     })
 }
 
-fn sqlserver_url_param_parts(params: Option<&str>) -> Vec<(Option<char>, &str)> {
+/// The parameters with the separator in front of each. Braces may contain separators.
+pub fn sqlserver_url_param_parts(params: Option<&str>) -> Vec<(Option<char>, &str)> {
     let source = params.unwrap_or("").trim().trim_start_matches('?');
     let mut parts = Vec::new();
     let mut separator = None;
