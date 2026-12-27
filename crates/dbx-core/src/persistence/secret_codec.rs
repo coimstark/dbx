@@ -132,6 +132,46 @@ impl SecretCodec {
         Self { key }
     }
 
+    pub(super) fn generate() -> Self {
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        Self::new(key)
+    }
+
+    pub(super) fn encoded_key(&self) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.key)
+    }
+
+    pub(super) fn from_encoded_key(encoded: &str) -> Result<Self, String> {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(Self::new)
+            .ok_or_else(|| "SECRET_KEY_INVALID".to_string())
+    }
+
+    /// Puts this key where [`SecretKeyPolicy::PlatformDefault`] finds it. A
+    /// different key that is already there belongs to other data and stays.
+    pub(super) fn persist_in_platform_store(self) -> Result<(), String> {
+        let stored = Self::resolve_platform_default(default_key_path(), false, |_| platform_keyring_codec(Some(self)))
+            .map(|resolved| resolved.codec);
+        let stored = match stored {
+            #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+            Err(error) if error == "KEY_PROVIDER_UNAVAILABLE" => {
+                write_key_file(&default_key_path().ok_or(error)?, false, self)?
+            }
+            other => other?,
+        };
+        if stored.key == self.key {
+            Ok(())
+        } else {
+            Err("The credential store already holds the key of another profile, so this profile has to keep its \
+                 master password"
+                .to_string())
+        }
+    }
+
     /// Build a codec from a high-entropy passphrase using Argon2id.
     pub fn from_passphrase(passphrase: &str) -> Result<Self, String> {
         if passphrase.is_empty() {
@@ -191,7 +231,9 @@ impl SecretCodec {
             #[cfg(any(test, feature = "test-support"))]
             SecretKeyPolicy::TestDataDir => Self::resolve_managed_data_dir(data_dir, allow_create),
             SecretKeyPolicy::PlatformDefault => {
-                Self::resolve_platform_default(default_key_path(), allow_create, platform_keyring_codec)
+                Self::resolve_platform_default(default_key_path(), allow_create, |allow_create| {
+                    platform_keyring_codec(allow_create.then(Self::generate))
+                })
             }
         }
     }
@@ -290,7 +332,7 @@ impl SecretCodec {
     }
 
     pub(crate) fn from_platform_store() -> Result<Option<Self>, String> {
-        platform_keyring_codec(false)
+        platform_keyring_codec(None)
     }
 
     pub(crate) fn persist_managed_data_dir_key(&self, data_dir: &std::path::Path) -> Result<(), String> {
@@ -395,9 +437,7 @@ impl SecretCodec {
 }
 
 #[cfg(all(feature = "os-keyring", target_os = "macos"))]
-fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, String> {
-    #[cfg(target_os = "windows")]
-    let _creation_lock = if allow_create { Some(lock_platform_key_creation()?) } else { None };
+fn platform_keyring_codec(create: Option<SecretCodec>) -> Result<Option<SecretCodec>, String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| format!("keyring entry unavailable: {error}"))?;
     match entry.get_password() {
@@ -411,14 +451,11 @@ fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, Str
         // diagnostics instead of the generic provider-unavailable code.
         Err(error) => return Err(format!("KEYRING_ACCESS_FAILED: {error}")),
     }
-    if !allow_create {
+    let Some(codec) = create else {
         return Ok(None);
-    }
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
-    entry.set_password(&encoded).map_err(|error| format!("KEYRING_WRITE_FAILED: {error}"))?;
-    Ok(Some(SecretCodec::new(key)))
+    };
+    entry.set_password(&codec.encoded_key()).map_err(|error| format!("KEYRING_WRITE_FAILED: {error}"))?;
+    Ok(Some(codec))
 }
 
 // The Windows credential API has no create-if-absent operation. Serialize DBX
@@ -442,11 +479,11 @@ fn lock_platform_key_creation() -> Result<std::fs::File, String> {
 }
 
 #[cfg(all(feature = "os-keyring", target_os = "windows"))]
-fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, String> {
+fn platform_keyring_codec(create: Option<SecretCodec>) -> Result<Option<SecretCodec>, String> {
     // Mirror restores and fresh-key creation both write to the shared
     // credential entry, so serialize them across data directories exactly like
     // fresh provisioning (see `lock_platform_key_creation`).
-    let _creation_lock = if allow_create { Some(lock_platform_key_creation()?) } else { None };
+    let _creation_lock = if create.is_some() { Some(lock_platform_key_creation()?) } else { None };
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| format!("keyring entry unavailable: {error}"))?;
     let keyring_read = match entry.get_password() {
@@ -464,7 +501,7 @@ fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, Str
         recovery_mirror_path().as_deref(),
         &dpapi_protect,
         &dpapi_unprotect,
-        allow_create,
+        create,
     )
 }
 
@@ -487,7 +524,7 @@ fn keyring_codec_with_recovery_mirror(
     mirror_path: Option<&std::path::Path>,
     protect: MirrorTransform<'_>,
     unprotect: MirrorTransform<'_>,
-    allow_create: bool,
+    create: Option<SecretCodec>,
 ) -> Result<Option<SecretCodec>, String> {
     match keyring_read {
         Ok(Some(material)) => {
@@ -507,7 +544,7 @@ fn keyring_codec_with_recovery_mirror(
                 if let Some(material) = read_recovery_mirror(path, unprotect) {
                     match SecretCodec::from_key_material(material.trim()) {
                         Ok(codec) => {
-                            if allow_create {
+                            if create.is_some() {
                                 // Restore the credential entry so the mirror and
                                 // the store stay in sync for the next launch.
                                 // Failure is not fatal: the mirror keeps working.
@@ -523,19 +560,17 @@ fn keyring_codec_with_recovery_mirror(
                     }
                 }
             }
-            if !allow_create {
+            let Some(codec) = create else {
                 return Ok(None);
-            }
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+            };
+            let encoded = codec.encoded_key();
             keyring_write(&encoded)?;
             if let Some(path) = mirror_path {
                 if let Err(error) = write_recovery_mirror(path, &encoded, protect) {
                     log::warn!("DBX secret key recovery mirror could not be created: {error}");
                 }
             }
-            Ok(Some(SecretCodec::new(key)))
+            Ok(Some(codec))
         }
         Err(error) => Err(error),
     }
@@ -656,8 +691,8 @@ fn take_crypt_blob(blob: windows_sys::Win32::Security::Cryptography::CRYPT_INTEG
 }
 
 #[cfg(all(feature = "os-keyring", target_os = "linux"))]
-fn platform_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, String> {
-    run_secret_service_operation(move || secret_service_keyring_codec(allow_create))
+fn platform_keyring_codec(create: Option<SecretCodec>) -> Result<Option<SecretCodec>, String> {
+    run_secret_service_operation(move || secret_service_keyring_codec(create))
 }
 
 #[cfg(any(test, all(feature = "os-keyring", target_os = "linux")))]
@@ -698,7 +733,7 @@ where
 }
 
 #[cfg(all(feature = "os-keyring", target_os = "linux"))]
-fn secret_service_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec>, String> {
+fn secret_service_keyring_codec(create: Option<SecretCodec>) -> Result<Option<SecretCodec>, String> {
     use secret_service::{blocking::SecretService, EncryptionType, Error as SecretServiceError};
     use std::collections::HashMap;
 
@@ -768,20 +803,19 @@ fn secret_service_keyring_codec(allow_create: bool) -> Result<Option<SecretCodec
                 SecretCodec::from_key_material(material.trim()).map_err(|_| "SECRET_KEY_INVALID".to_string())?;
             Ok(Some(codec))
         }
-        None if allow_create => {
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+        None => {
+            let Some(codec) = create else {
+                return Ok(None);
+            };
             let mut created = HashMap::new();
             created.insert("target", KEYRING_TARGET);
             created.insert("service", KEYRING_SERVICE);
             created.insert("username", KEYRING_USER);
             collection
-                .create_item("DBX secret-store key", created, encoded.as_bytes(), true, "text/plain")
+                .create_item("DBX secret-store key", created, codec.encoded_key().as_bytes(), true, "text/plain")
                 .map_err(|error| format!("KEYRING_WRITE_FAILED: {error}"))?;
-            Ok(Some(SecretCodec::new(key)))
+            Ok(Some(codec))
         }
-        None => Ok(None),
     }
 }
 
@@ -797,8 +831,28 @@ fn collection_path_is_registered<'a>(path: &str, collection_paths: impl IntoIter
     collection_paths.into_iter().any(|candidate| candidate == path)
 }
 
+/// Whether reading the key now would make the system ask the user. Tries to read
+/// it with prompts switched off, so nothing appears on the screen.
+#[cfg(all(feature = "os-keyring", target_os = "macos", not(test)))]
+pub(super) fn platform_store_would_prompt() -> bool {
+    let Ok(_no_prompts) = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction() else {
+        return true;
+    };
+    match keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).and_then(|entry| entry.get_password()) {
+        Ok(_) | Err(keyring::Error::NoEntry) => false,
+        Err(_) => true,
+    }
+}
+
+/// Windows does not ask. On Linux the Secret Service asks for the password of a
+/// locked keyring itself, in a dialog that says so.
+#[cfg(not(all(feature = "os-keyring", target_os = "macos", not(test))))]
+pub(super) fn platform_store_would_prompt() -> bool {
+    false
+}
+
 #[cfg(not(feature = "os-keyring"))]
-fn platform_keyring_codec(_allow_create: bool) -> Result<Option<SecretCodec>, String> {
+fn platform_keyring_codec(_create: Option<SecretCodec>) -> Result<Option<SecretCodec>, String> {
     // Cross/server builds compile without the OS keyring backend; the managed
     // .dbx/secret.key file remains the key material source.
     Ok(None)
@@ -1010,7 +1064,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            true,
+            Some(super::SecretCodec::generate()),
         )
         .unwrap()
         .expect("live key must resolve");
@@ -1031,7 +1085,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            true,
+            Some(super::SecretCodec::generate()),
         )
         .unwrap()
         .unwrap();
@@ -1045,7 +1099,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            false,
+            None,
         )
         .unwrap()
         .expect("mirror must recover the key");
@@ -1069,7 +1123,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            true,
+            Some(super::SecretCodec::generate()),
         )
         .unwrap()
         .unwrap();
@@ -1094,7 +1148,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            true,
+            Some(super::SecretCodec::generate()),
         ) {
             Err(error) => error,
             // SecretCodec deliberately has no Debug impl (key material), so
@@ -1123,7 +1177,7 @@ mod tests {
             Some(&mirror),
             &fake_protect,
             &fake_unprotect,
-            true,
+            Some(super::SecretCodec::generate()),
         )
         .unwrap()
         .unwrap();

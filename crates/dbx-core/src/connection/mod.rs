@@ -613,6 +613,8 @@ pub struct AppState {
     connection_lifecycles: std::sync::Mutex<HashMap<String, ConnectionLifecycle>>,
     shared_resource_budgets: std::sync::Mutex<HashMap<String, SharedResourceBudget>>,
     pub configs: RwLock<HashMap<String, ConnectionConfig>>,
+    /// Connections in `configs` whose saved secrets have not been read yet.
+    sealed_connections: std::sync::Mutex<HashSet<String>>,
     pub running_queries: RunningQueries,
     pub routine_operations: crate::schema::oracle_routines::RoutineOperationRegistry,
     pub tunnels: Arc<TunnelManager>,
@@ -2293,6 +2295,40 @@ impl AppState {
         }
     }
 
+    /// Replaces the saved connections by ones listed without their secrets, see
+    /// [`Storage::load_connections_without_secrets`]. The secrets of a connection
+    /// are read when it is first used, so that starting the application does not
+    /// open the platform credential store.
+    pub async fn replace_configs_sealed(&self, listed: Vec<(ConnectionConfig, bool)>) {
+        let sealed = listed.iter().filter(|(_, sealed)| *sealed).map(|(config, _)| config.id.clone()).collect();
+        let mut configs = self.configs.write().await;
+        *configs = listed.into_iter().map(|(config, _)| (config.id.clone(), config)).collect();
+        *self.sealed_connections.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sealed;
+    }
+
+    /// Puts a complete configuration in place, secrets included.
+    pub async fn insert_open_config(&self, config: ConnectionConfig) {
+        let mut configs = self.configs.write().await;
+        self.sealed_connections.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&config.id);
+        configs.insert(config.id.clone(), config);
+    }
+
+    fn is_sealed(&self, connection_id: &str) -> bool {
+        self.sealed_connections.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(connection_id)
+    }
+
+    async fn open_sealed_connection(&self, connection_id: &str) -> Result<(), String> {
+        if !self.is_sealed(connection_id) {
+            return Ok(());
+        }
+        let saved = self.storage.load_connection(connection_id).await?;
+        // Another task may have opened or replaced it while the user was asked.
+        if let Some(config) = saved.filter(|_| self.is_sealed(connection_id)) {
+            self.insert_open_config(config).await;
+        }
+        Ok(())
+    }
+
     /// save_password=false 连接：持久化/运行态 config 的 password 恒为空，从本次
     /// 运行期会话凭据仓库补主密码，使手动/编辑器/AI/元数据/池重建复用首次输入，
     /// 不再反复弹窗。会话凭据只在内存中，进程退出即丢；"断开并忘记"后仓库为空，
@@ -2462,6 +2498,7 @@ impl AppState {
             connection_lifecycles: std::sync::Mutex::new(HashMap::new()),
             shared_resource_budgets: std::sync::Mutex::new(HashMap::new()),
             configs: RwLock::new(HashMap::new()),
+            sealed_connections: std::sync::Mutex::default(),
             running_queries: RunningQueries::default(),
             routine_operations: crate::schema::oracle_routines::RoutineOperationRegistry::default(),
             tunnels: Arc::new(TunnelManager::new(data_dir)),
@@ -4060,6 +4097,7 @@ impl AppState {
         session_role: AgentSessionRole,
         connection_attempt: Option<u64>,
     ) -> Result<ConnectionPoolReceipt, String> {
+        self.open_sealed_connection(connection_id).await?;
         let config = {
             let configs = self.configs.read().await;
             configs.get(connection_id).ok_or("Connection config not found")?.clone()
@@ -10794,6 +10832,28 @@ mod tests {
         assert_eq!(db_config.password, "");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_sealed_connection_gets_its_secrets_when_it_is_first_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.path().join("storage.db")).await.unwrap();
+        let mut config = mysql_config(None);
+        config.password = "saved".to_string();
+        storage.save_connections(&[config.clone()]).await.unwrap();
+        let state = AppState::new_with_plugin_dir(storage, dir.path().join("plugins"));
+        let password = async || state.configs.read().await[&config.id].password.clone();
+
+        state.replace_configs_sealed(state.storage.load_connections_without_secrets().await.unwrap()).await;
+        assert_eq!(password().await, "");
+        state.open_sealed_connection(&config.id).await.unwrap();
+        assert_eq!(password().await, "saved");
+
+        // One that was put in place complete is not replaced by the saved one.
+        state.replace_configs_sealed(state.storage.load_connections_without_secrets().await.unwrap()).await;
+        state.insert_open_config(ConnectionConfig { password: "typed".into(), ..config.clone() }).await;
+        state.open_sealed_connection(&config.id).await.unwrap();
+        assert_eq!(password().await, "typed");
     }
 
     #[tokio::test]

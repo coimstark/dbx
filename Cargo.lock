@@ -2329,6 +2329,7 @@ dependencies = [
  "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
  "secret-service",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "serde_yaml_ng",

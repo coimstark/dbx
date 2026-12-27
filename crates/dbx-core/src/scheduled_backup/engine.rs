@@ -53,7 +53,7 @@ impl BackupService {
             let Some(leader) = self.try_worker_lock().map_err(|error| error.to_string())? else {
                 break;
             };
-            if !self.store.has_pending_work().await? || !self.state.storage.inspect_data_migration().await?.is_ready() {
+            if !self.store.has_pending_work().await? || self.state.storage.needs_data_migration().await? {
                 break;
             }
             if stop.is_cancelled() {
@@ -75,8 +75,8 @@ impl BackupService {
         let mut migration_ready = false;
         while !stop.is_cancelled() && !drain.is_cancelled() {
             if !migration_ready {
-                migration_ready = match self.state.storage.inspect_data_migration().await {
-                    Ok(status) => status.is_ready(),
+                migration_ready = match self.state.storage.needs_data_migration().await {
+                    Ok(pending) => !pending,
                     Err(error) => {
                         log::warn!("[database-backup] waiting for data migration: {error}");
                         false
@@ -229,10 +229,8 @@ impl BackupService {
         self.validate_destination(&job.config.destination_directory)?;
         let connection = state
             .storage
-            .load_connections()
+            .load_connection(&job.config.connection_id)
             .await?
-            .into_iter()
-            .find(|c| c.id == job.config.connection_id)
             .ok_or("Saved backup connection is unavailable")?;
         if !matches!(connection.db_type, DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::OpenGauss) {
             return Err("This connection does not support consistent scheduled backups".into());

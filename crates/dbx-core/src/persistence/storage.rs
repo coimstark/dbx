@@ -44,6 +44,7 @@ use crate::history::{
 use crate::models::connection::{
     ConnectionConfig, DatabaseConnectionInfo, DatabaseType, OracleConnectVariant, TransportLayerConfig,
 };
+use crate::persistence::secret_access::{SecretAccess, MASTER_PASSWORD_REQUIRED};
 use crate::persistence::secret_codec::{SecretCodec, SecretKeyPolicy, SecretKeyResolution, SecretKeySource};
 use crate::persistence::task_history::{
     RowCountState, TaskEndpointSnapshot, TaskHistoryStorageError, TaskItemKind, TaskItemStatus, TaskLifecycleOwner,
@@ -354,6 +355,7 @@ pub struct Storage {
     migration_failure: Arc<Mutex<Option<MigrationFailure>>>,
     desktop_credential_recovery: bool,
     credential_reset_confirmation: Arc<Mutex<Option<credential_reset::Confirmation>>>,
+    pub(super) secret_access: Arc<SecretAccess>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1646,6 +1648,77 @@ fn migration_safe_message(code: &str, _error: &str) -> String {
     }
 }
 
+/// Counts of what is stored, without decrypting anything: plaintext secrets, encrypted
+/// secrets, connections, plugin secrets, AI secrets, tunnel secrets, sync credentials.
+type StoredSecretCounts = (i64, i64, i64, i64, i64, i64, i64);
+
+fn scan_stored_secrets(conn: &mut Connection) -> Result<StoredSecretCounts, String> {
+    let plaintext: i64 = conn
+        .query_row("SELECT COUNT(*) FROM connection_secrets WHERE secret <> ''", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let encrypted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM connection_secrets WHERE secret_enc IS NOT NULL AND secret_enc <> ''",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let connections: i64 =
+        conn.query_row("SELECT COUNT(*) FROM connections", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let plugins: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM connection_secrets WHERE key LIKE 'plugin_connection.%' AND secret <> ''",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let ai = count_ai_secret_rows(conn)?;
+    let tunnels = count_tunnel_secret_rows(conn)?;
+    let inline_connections: i64 = {
+        let mut statement = conn.prepare("SELECT config_json FROM connections").map_err(|e| e.to_string())?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let mut count = 0;
+        for row in rows {
+            let json = row.map_err(|e| e.to_string())?;
+            // Legacy rows saved by older app versions may carry a db_type the
+            // current enum no longer knows (e.g. pre-plugin `s3`). load_connections
+            // skips those at runtime, so they must not brick the migration either.
+            let config: ConnectionConfig = match serde_json::from_str(&json) {
+                Ok(config) => config,
+                Err(error) => {
+                    warn!("Skipping unreadable saved connection during migration preflight: {error}");
+                    continue;
+                }
+            };
+            if connection_config_has_inline_secrets(&config) {
+                count += 1;
+            }
+        }
+        count
+    };
+    let sync_credentials: i64 = conn
+        .query_row("SELECT settings_json FROM app_settings WHERE id = 1", [], |row| row.get::<_, String>(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .map(|json| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json)
+                .ok()
+                .map(|settings| {
+                    ["local_device_secret", "webdav_sync_secrets_passphrase"]
+                        .iter()
+                        .filter(|key| settings.get(**key).is_some_and(nonempty_json_value))
+                        .count()
+                        + settings
+                            .get("webdav_passwords")
+                            .and_then(serde_json::Value::as_object)
+                            .map_or(0, serde_json::Map::len)
+                })
+                .unwrap_or(0) as i64
+        })
+        .unwrap_or(0);
+    Ok((plaintext + inline_connections, encrypted, connections, plugins, ai, tunnels, sync_credentials))
+}
+
 const LEGACY_JSON_NAMES: &[&str] = &[
     "connections.json",
     "secrets.json",
@@ -1699,6 +1772,7 @@ impl Storage {
             migration_failure: Arc::new(Mutex::new(None)),
             desktop_credential_recovery: false,
             credential_reset_confirmation: Arc::new(Mutex::new(None)),
+            secret_access: Arc::default(),
         };
         // Best-effort: switching journal mode is itself a lock-sensitive
         // operation, so a transient failure here (e.g. another process
@@ -1798,6 +1872,10 @@ impl Storage {
                 *cache = None;
             }
         }
+        if self.uses_master_password() {
+            // Never fall back to another key: it could not open this profile.
+            return Err(MASTER_PASSWORD_REQUIRED.to_string());
+        }
         let resolved = SecretCodec::resolve(self.secret_key_policy, self.data_dir(), allow_create)?;
         // A fresh successful resolve supersedes any cached failure recorded
         // while the platform store was locked or unavailable, so read-only
@@ -1817,7 +1895,7 @@ impl Storage {
     /// and migration invalidates the cache, so no caller serves material that
     /// the provider no longer agrees with. Callers that must observe a key
     /// change immediately (status probes, migration) use `resolve_secret_key`.
-    fn secret_codec(&self, allow_create: bool) -> Result<SecretCodec, String> {
+    pub(super) fn secret_codec(&self, allow_create: bool) -> Result<SecretCodec, String> {
         if let Some(cached) = self.cached_secret_codec() {
             return Ok(cached);
         }
@@ -1831,7 +1909,7 @@ impl Storage {
         Ok(codec)
     }
 
-    fn cached_secret_codec(&self) -> Option<SecretCodec> {
+    pub(super) fn cached_secret_codec(&self) -> Option<SecretCodec> {
         let mut cache = self.secret_codec_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let cached = cache.as_ref()?;
         let codec = cached.codec;
@@ -1857,6 +1935,31 @@ impl Storage {
         }
     }
 
+    pub(super) fn remember_secret_codec(&self, codec: SecretCodec) {
+        *self.secret_key_error_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.cache_secret_codec(codec, self.key_file_digests());
+    }
+
+    pub(super) fn secret_key_policy(&self) -> SecretKeyPolicy {
+        self.secret_key_policy
+    }
+
+    pub(super) fn key_file_exists(&self) -> bool {
+        self.secret_key_policy.key_files(self.data_dir()).iter().any(|path| path.exists())
+    }
+
+    pub(super) async fn has_encrypted_secrets(&self) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM connection_secrets WHERE secret_enc IS NOT NULL AND secret_enc <> '')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     fn invalidate_secret_codec(&self) {
         *self.secret_codec_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.secret_key_error_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -1878,7 +1981,7 @@ impl Storage {
     }
 
     async fn secret_codec_for_write(&self, needs_key: bool) -> Result<SecretCodec, String> {
-        match self.secret_codec(false) {
+        match self.open_secret_store().await {
             Ok(codec) => Ok(codec),
             Err(error)
                 if matches!(
@@ -2038,6 +2141,21 @@ impl Storage {
         self.inspect_data_migration_with_error_cache(false).await
     }
 
+    /// Whether data of an earlier version still has to be migrated. Unlike
+    /// [`Self::inspect_data_migration`] this never reads the key, so it is safe
+    /// while an application starts or waits in the background.
+    pub async fn needs_data_migration(&self) -> Result<bool, String> {
+        let failed = self.migration_failure.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if failed
+            || matches!(self.load_migration_state().await?.state, MigrationState::Failed | MigrationState::Running)
+            || self.legacy_json_files().await?.iter().any(|file| file.exists)
+        {
+            return Ok(true);
+        }
+        let (plaintext, _, _, _, ai, tunnels, sync_credentials) = self.with_conn(scan_stored_secrets).await?;
+        Ok(plaintext + ai + tunnels + sync_credentials > 0)
+    }
+
     async fn inspect_data_migration_with_error_cache(
         &self,
         use_cached_key_error: bool,
@@ -2058,7 +2176,7 @@ impl Storage {
             stored.error_message = Some(migration_safe_message("MIGRATION_INTERRUPTED", ""));
         }
         let current_fingerprint = self.migration_source_fingerprint().await?;
-        let cached_scan: Option<(i64, i64, i64, i64, i64, i64, i64)> =
+        let cached_scan: Option<StoredSecretCounts> =
             if stored.source_fingerprint.as_deref() == Some(current_fingerprint.as_str()) {
                 serde_json::from_str::<serde_json::Value>(&stored.counts_json).ok().and_then(|value| {
                     // A state transition may update source_fingerprint without a scan.
@@ -2072,79 +2190,7 @@ impl Storage {
             };
         let (plaintext, encrypted, connections, plugins, ai, tunnels, sync_credentials) = match cached_scan {
             Some(scan) => scan,
-            None => {
-                self.with_conn(|conn| {
-                    let plaintext: i64 = conn
-                        .query_row("SELECT COUNT(*) FROM connection_secrets WHERE secret <> ''", [], |row| row.get(0))
-                        .map_err(|e| e.to_string())?;
-                    let encrypted: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM connection_secrets WHERE secret_enc IS NOT NULL AND secret_enc <> ''",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let connections: i64 = conn
-                        .query_row("SELECT COUNT(*) FROM connections", [], |row| row.get(0))
-                        .map_err(|e| e.to_string())?;
-                    let plugins: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM connection_secrets WHERE key LIKE 'plugin_connection.%' AND secret <> ''",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let ai = count_ai_secret_rows(conn)?;
-                    let tunnels = count_tunnel_secret_rows(conn)?;
-                    let inline_connections: i64 = {
-                        let mut statement =
-                            conn.prepare("SELECT config_json FROM connections").map_err(|e| e.to_string())?;
-                        let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-                        let mut count = 0;
-                        for row in rows {
-                            let json = row.map_err(|e| e.to_string())?;
-                            // Legacy rows saved by older app versions may carry a db_type the
-                            // current enum no longer knows (e.g. pre-plugin `s3`). load_connections
-                            // skips those at runtime, so they must not brick the migration either.
-                            let config: ConnectionConfig = match serde_json::from_str(&json) {
-                                Ok(config) => config,
-                                Err(error) => {
-                                    warn!("Skipping unreadable saved connection during migration preflight: {error}");
-                                    continue;
-                                }
-                            };
-                            if connection_config_has_inline_secrets(&config) {
-                                count += 1;
-                            }
-                        }
-                        count
-                    };
-                    let sync_credentials: i64 = conn
-                        .query_row("SELECT settings_json FROM app_settings WHERE id = 1", [], |row| {
-                            row.get::<_, String>(0)
-                        })
-                        .optional()
-                        .map_err(|e| e.to_string())?
-                        .map(|json| {
-                            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&json)
-                                .ok()
-                                .map(|settings| {
-                                    ["local_device_secret", "webdav_sync_secrets_passphrase"]
-                                        .iter()
-                                        .filter(|key| settings.get(**key).is_some_and(nonempty_json_value))
-                                        .count()
-                                        + settings
-                                            .get("webdav_passwords")
-                                            .and_then(serde_json::Value::as_object)
-                                            .map_or(0, serde_json::Map::len)
-                                })
-                                .unwrap_or(0) as i64
-                        })
-                        .unwrap_or(0);
-                    Ok((plaintext + inline_connections, encrypted, connections, plugins, ai, tunnels, sync_credentials))
-                })
-                .await?
-            }
+            None => self.with_conn(scan_stored_secrets).await?,
         };
         // This probe is deliberately read-only. It must not create a keyring
         // entry, key file, or change permissions while displaying status.
@@ -2319,7 +2365,7 @@ impl Storage {
         Ok(preflight)
     }
 
-    async fn validate_existing_encrypted_data(&self, codec: SecretCodec) -> Result<(), String> {
+    pub(super) async fn validate_existing_encrypted_data(&self, codec: SecretCodec) -> Result<(), String> {
         use crate::persistence::secret_codec::SecretReadError;
         // Keep database failures separate from authentication failures. One
         // successful authentication rules out a wholly mismatched key.
@@ -3176,7 +3222,9 @@ fn connection_config_has_inline_secrets(config: &ConnectionConfig) -> bool {
     let auth_secret = external
         .get("auth")
         .and_then(serde_json::Value::as_object)
-        .and_then(|auth| ["token", "password", "value", "clientSecret"].iter().find_map(|key| auth.get(*key)))
+        .and_then(|auth| {
+            ["token", "password", "value", "clientSecret", "refreshToken"].iter().find_map(|key| auth.get(*key))
+        })
         .is_some_and(nonempty_json_value);
     let signing_secret = external
         .get("tokenSigning")
@@ -8350,8 +8398,12 @@ impl Storage {
     /// through [`Storage::delete_connections`] with explicit ids.
     pub async fn save_connections(&self, configs: &[ConnectionConfig]) -> Result<(), String> {
         let mut configs = configs.to_vec();
-        let needs_key = configs.iter().any(connection_config_has_inline_secrets);
-        let codec = self.secret_codec_for_write(needs_key).await?;
+        // Connections without secrets are saved without opening the secret store.
+        let codec = if configs.iter().any(connection_config_has_inline_secrets) {
+            self.secret_codec_for_write(true).await?
+        } else {
+            SecretCodec::generate()
+        };
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             for config in &mut configs {
@@ -9019,135 +9071,161 @@ impl Storage {
     }
 
     pub async fn load_connections(&self) -> Result<Vec<ConnectionConfig>, String> {
-        let rows: Vec<(String, String)> = self
+        let mut configs = Vec::new();
+        for (config, _) in self.load_connections_without_secrets().await? {
+            configs.push(self.with_saved_secrets(config).await?);
+        }
+        Ok(configs)
+    }
+
+    /// One saved connection with its secrets.
+    pub async fn load_connection(&self, id: &str) -> Result<Option<ConnectionConfig>, String> {
+        let found = self.load_connections_without_secrets().await?.into_iter().find(|(config, _)| config.id == id);
+        match found {
+            Some((config, _)) => self.with_saved_secrets(config).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The saved connections as they can be listed without reading the key, each
+    /// with whether [`Self::load_connection`] would add secrets to it. Such a
+    /// connection must not be saved again as it is: that would delete them.
+    pub async fn load_connections_without_secrets(&self) -> Result<Vec<(ConnectionConfig, bool)>, String> {
+        let rows: Vec<(String, String, bool)> = self
             .with_conn(|conn| {
-                let mut stmt = conn.prepare("SELECT id, config_json FROM connections").map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, config_json, EXISTS(SELECT 1 FROM connection_secrets s
+                             WHERE s.connection_id = c.id AND (s.secret <> '' OR IFNULL(s.secret_enc, '') <> ''))
+                         FROM connections c",
+                    )
                     .map_err(|e| e.to_string())?;
+                let rows =
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(|e| e.to_string())?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
             })
             .await?;
-
         let mut configs = Vec::new();
-        for (id, json) in rows {
-            let mut config: ConnectionConfig = match serde_json::from_str(&json) {
-                Ok(config) => config,
-                Err(error) => {
-                    warn!("Skipping unreadable saved connection '{}': {}", id, error);
-                    continue;
-                }
-            };
-            config.password = self.get_secret(&id, "password").await?.unwrap_or_default();
-            config.url_params = self.get_secret(&id, URL_PARAMS_SECRET_KEY).await?.or(config.url_params);
-            for index in 0..config.transport_layers.len() {
-                let layer_for_key = config.transport_layers[index].clone();
-                match &mut config.transport_layers[index] {
-                    TransportLayerConfig::Ssh(ssh) => {
-                        ssh.password = self
-                            .get_secret(&id, &transport_layer_ssh_password_key(index, &layer_for_key))
-                            .await?
-                            .or(match &layer_for_key {
-                                TransportLayerConfig::Ssh(layer) if layer.id == "legacy" => {
-                                    self.get_secret(&id, "ssh_password").await?
-                                }
-                                TransportLayerConfig::Ssh(layer) => {
-                                    self.get_secret(&id, &ssh_tunnel_password_key(index, layer)).await?
-                                }
-                                TransportLayerConfig::Proxy(_) | TransportLayerConfig::HttpTunnel(_) => None,
-                            })
-                            .unwrap_or_default();
-                        ssh.key_passphrase = self
-                            .get_secret(&id, &transport_layer_ssh_key_passphrase_key(index, &layer_for_key))
-                            .await?
-                            .or(match &layer_for_key {
-                                TransportLayerConfig::Ssh(layer) if layer.id == "legacy" => {
-                                    self.get_secret(&id, "ssh_key_passphrase").await?
-                                }
-                                TransportLayerConfig::Ssh(layer) => {
-                                    self.get_secret(&id, &ssh_tunnel_key_passphrase_key(index, layer)).await?
-                                }
-                                TransportLayerConfig::Proxy(_) | TransportLayerConfig::HttpTunnel(_) => None,
-                            })
-                            .unwrap_or_default();
-                    }
-                    TransportLayerConfig::Proxy(proxy) => {
-                        proxy.password = self
-                            .get_secret(&id, &transport_layer_proxy_password_key(index, &layer_for_key))
-                            .await?
-                            .or(match &layer_for_key {
-                                TransportLayerConfig::Proxy(layer) if layer.id == "legacy-proxy" => {
-                                    self.get_secret(&id, "proxy_password").await?
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default();
-                    }
-                    TransportLayerConfig::HttpTunnel(http) => {
-                        http.token = self
-                            .get_secret(&id, &transport_layer_http_tunnel_token_key(index, &layer_for_key))
-                            .await?
-                            .unwrap_or_default();
-                    }
-                }
+        for (id, json, has_secrets) in rows {
+            match serde_json::from_str::<ConnectionConfig>(&json) {
+                // The row's id is the one its secrets are filed under.
+                Ok(config) => configs.push((ConnectionConfig { id, ..config }, has_secrets)),
+                Err(error) => warn!("Skipping unreadable saved connection '{}': {}", id, error),
             }
-            config.redis_sentinel_password = self.get_secret(&id, "redis_sentinel_password").await?.unwrap_or_default();
-            config.connection_string = self.get_secret(&id, "connection_string").await?;
-            config.init_script = self.get_secret(&id, "init_script").await?;
-            let stored_plugin_secrets = load_plugin_connection_secrets(self, &id).await?;
-            if !stored_plugin_secrets.is_empty() {
-                config.connection_secrets = stored_plugin_secrets;
-            }
-            let needs_rocketmq_rewrite = normalize_rocketmq_credentials(&mut config);
-            let needs_mq_auth_rewrite = self.hydrate_mq_auth_secrets(&id, &mut config).await?;
-            let needs_mqtt_auth_rewrite = self.hydrate_mqtt_auth_secret(&id, &mut config).await?;
-            let needs_mq_token_signing_rewrite = self.hydrate_mq_token_signing_secret(&id, &mut config).await?;
-            let needs_nacos_auth_rewrite = self.hydrate_nacos_auth_secret(&id, &mut config).await?;
-            let needs_cassandra_tls_rewrite = self.hydrate_cassandra_tls_secrets(&id, &mut config).await?;
-            let needs_salesforce_auth_rewrite = self.hydrate_salesforce_auth_secrets(&id, &mut config).await?;
-            let mut needs_plugin_secret_rewrite = false;
-            let plugin_secret_keys = config.connection_secrets.keys().cloned().collect::<Vec<_>>();
-            for key in plugin_secret_keys {
-                let storage_key = plugin_connection_secret_key(&key)?;
-                let current = config.connection_secrets.get(&key).cloned().unwrap_or_default();
-                if current.is_empty() {
-                    if let Some(secret) = self.get_secret(&id, &storage_key).await? {
-                        config.connection_secrets.insert(key, secret);
-                    }
-                } else {
-                    self.set_secret(&id, &storage_key, &current).await?;
-                    needs_plugin_secret_rewrite = true;
-                }
-            }
-            let needs_external_secret_rewrite = needs_rocketmq_rewrite
-                || needs_mq_auth_rewrite
-                || needs_mqtt_auth_rewrite
-                || needs_mq_token_signing_rewrite
-                || needs_nacos_auth_rewrite
-                || needs_cassandra_tls_rewrite
-                || needs_salesforce_auth_rewrite
-                || needs_plugin_secret_rewrite;
-            if needs_external_secret_rewrite {
-                // `config` is hydrated above, so always use the canonical
-                // full scrubber before persisting it again. Otherwise a
-                // plugin-secret rewrite could write the decrypted password,
-                // SSH credentials, or connection string back to config_json.
-                let sanitized = sanitized_connection_config(&config);
-                let sanitized_json = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
-                let update_id = id.clone();
-                self.with_conn(move |conn| {
-                    conn.execute(
-                        "UPDATE connections SET config_json = ?1 WHERE id = ?2",
-                        params![sanitized_json, update_id],
-                    )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-                })
-                .await?;
-            }
-            configs.push(config.canonicalized());
         }
         Ok(configs)
+    }
+
+    async fn with_saved_secrets(&self, mut config: ConnectionConfig) -> Result<ConnectionConfig, String> {
+        let id = &config.id.clone();
+        config.password = self.get_secret(id, "password").await?.unwrap_or_default();
+        config.url_params = self.get_secret(id, URL_PARAMS_SECRET_KEY).await?.or(config.url_params);
+        for index in 0..config.transport_layers.len() {
+            let layer_for_key = config.transport_layers[index].clone();
+            match &mut config.transport_layers[index] {
+                TransportLayerConfig::Ssh(ssh) => {
+                    ssh.password = self
+                        .get_secret(id, &transport_layer_ssh_password_key(index, &layer_for_key))
+                        .await?
+                        .or(match &layer_for_key {
+                            TransportLayerConfig::Ssh(layer) if layer.id == "legacy" => {
+                                self.get_secret(id, "ssh_password").await?
+                            }
+                            TransportLayerConfig::Ssh(layer) => {
+                                self.get_secret(id, &ssh_tunnel_password_key(index, layer)).await?
+                            }
+                            TransportLayerConfig::Proxy(_) | TransportLayerConfig::HttpTunnel(_) => None,
+                        })
+                        .unwrap_or_default();
+                    ssh.key_passphrase = self
+                        .get_secret(id, &transport_layer_ssh_key_passphrase_key(index, &layer_for_key))
+                        .await?
+                        .or(match &layer_for_key {
+                            TransportLayerConfig::Ssh(layer) if layer.id == "legacy" => {
+                                self.get_secret(id, "ssh_key_passphrase").await?
+                            }
+                            TransportLayerConfig::Ssh(layer) => {
+                                self.get_secret(id, &ssh_tunnel_key_passphrase_key(index, layer)).await?
+                            }
+                            TransportLayerConfig::Proxy(_) | TransportLayerConfig::HttpTunnel(_) => None,
+                        })
+                        .unwrap_or_default();
+                }
+                TransportLayerConfig::Proxy(proxy) => {
+                    proxy.password = self
+                        .get_secret(id, &transport_layer_proxy_password_key(index, &layer_for_key))
+                        .await?
+                        .or(match &layer_for_key {
+                            TransportLayerConfig::Proxy(layer) if layer.id == "legacy-proxy" => {
+                                self.get_secret(id, "proxy_password").await?
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                }
+                TransportLayerConfig::HttpTunnel(http) => {
+                    http.token = self
+                        .get_secret(id, &transport_layer_http_tunnel_token_key(index, &layer_for_key))
+                        .await?
+                        .unwrap_or_default();
+                }
+            }
+        }
+        config.redis_sentinel_password = self.get_secret(id, "redis_sentinel_password").await?.unwrap_or_default();
+        config.connection_string = self.get_secret(id, "connection_string").await?;
+        config.init_script = self.get_secret(id, "init_script").await?;
+        let stored_plugin_secrets = load_plugin_connection_secrets(self, id).await?;
+        if !stored_plugin_secrets.is_empty() {
+            config.connection_secrets = stored_plugin_secrets;
+        }
+        let needs_rocketmq_rewrite = normalize_rocketmq_credentials(&mut config);
+        let needs_mq_auth_rewrite = self.hydrate_mq_auth_secrets(id, &mut config).await?;
+        let needs_mqtt_auth_rewrite = self.hydrate_mqtt_auth_secret(id, &mut config).await?;
+        let needs_mq_token_signing_rewrite = self.hydrate_mq_token_signing_secret(id, &mut config).await?;
+        let needs_nacos_auth_rewrite = self.hydrate_nacos_auth_secret(id, &mut config).await?;
+        let needs_cassandra_tls_rewrite = self.hydrate_cassandra_tls_secrets(id, &mut config).await?;
+        let needs_salesforce_auth_rewrite = self.hydrate_salesforce_auth_secrets(id, &mut config).await?;
+        let mut needs_plugin_secret_rewrite = false;
+        let plugin_secret_keys = config.connection_secrets.keys().cloned().collect::<Vec<_>>();
+        for key in plugin_secret_keys {
+            let storage_key = plugin_connection_secret_key(&key)?;
+            let current = config.connection_secrets.get(&key).cloned().unwrap_or_default();
+            if current.is_empty() {
+                if let Some(secret) = self.get_secret(id, &storage_key).await? {
+                    config.connection_secrets.insert(key, secret);
+                }
+            } else {
+                self.set_secret(id, &storage_key, &current).await?;
+                needs_plugin_secret_rewrite = true;
+            }
+        }
+        let needs_external_secret_rewrite = needs_rocketmq_rewrite
+            || needs_mq_auth_rewrite
+            || needs_mqtt_auth_rewrite
+            || needs_mq_token_signing_rewrite
+            || needs_nacos_auth_rewrite
+            || needs_cassandra_tls_rewrite
+            || needs_salesforce_auth_rewrite
+            || needs_plugin_secret_rewrite;
+        if needs_external_secret_rewrite {
+            // `config` is hydrated above, so always use the canonical
+            // full scrubber before persisting it again. Otherwise a
+            // plugin-secret rewrite could write the decrypted password,
+            // SSH credentials, or connection string back to config_json.
+            let sanitized = sanitized_connection_config(&config);
+            let sanitized_json = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
+            let update_id = id.to_string();
+            self.with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE connections SET config_json = ?1 WHERE id = ?2",
+                    params![sanitized_json, update_id],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+            .await?;
+        }
+        Ok(config.canonicalized())
     }
 
     async fn hydrate_mq_auth_secrets(
@@ -9773,7 +9851,7 @@ impl Storage {
             return Ok(None);
         };
         if let Some(encrypted) = encrypted.filter(|value| !value.is_empty()) {
-            return self.secret_codec(false)?.decrypt(&connection_id, &key, &encrypted).map(Some);
+            return self.open_secret_store().await?.decrypt(&connection_id, &key, &encrypted).map(Some);
         }
         if !legacy.is_empty() {
             // Read old plaintext rows during migration and opportunistically

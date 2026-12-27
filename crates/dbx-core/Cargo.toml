@@ -24,7 +24,7 @@ openapi = ["dbx-types/openapi", "dbx-sql/openapi"]
 # keychain via the keyring crate, Linux Secret Service via the pure-Rust
 # secret-service/zbus client so cross builds (zigbuild) link no C libdbus.
 # Desktop and native package builds enable this.
-os-keyring = ["dep:keyring", "dep:secret-service"]
+os-keyring = ["dep:keyring", "dep:secret-service", "dep:security-framework"]
 system-fonts = ["font-kit"]
 
 [dependencies]
@@ -103,6 +103,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustls-native-certs = "0.8"
+security-framework = { version = "3", optional = true }
 
 [dev-dependencies]
 rustls-native-certs = "0.8"
