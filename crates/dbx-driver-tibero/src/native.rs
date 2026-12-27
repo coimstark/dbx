@@ -1,4 +1,4 @@
-//! Runs statements with the vendor client library in this process.
+//! Runs statements with the Tibero SDK in this process.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{Statement, Target};
 use crate::execution::QUERY_CANCELED;
-use crate::runtime::EXTERNAL_DRIVER_GUIDANCE;
+use crate::runtime::VENDOR_CLIENT_GUIDANCE;
 use crate::sql_catalog::{format_outcome_safe_error, is_query_returning_rows, MUTATION_OUTCOME_UNKNOWN};
 use crate::types::{QueryMessage, QueryResult};
 use crate::{TiberoParam, TiberoStreamItem};
@@ -47,7 +47,7 @@ pub(crate) fn map_tibero_error(err: TiberoError) -> String {
         text = format!("{text}: {message}");
     }
     if matches!(err, TiberoError::Client(_)) {
-        text = format!("{text}. {EXTERNAL_DRIVER_GUIDANCE}");
+        text = format!("{text}. {VENDOR_CLIENT_GUIDANCE}");
     }
     text
 }
@@ -80,6 +80,9 @@ pub(crate) async fn open(target: Target) -> Result<Pool, String> {
         ConnectOptions::definition(target.definition, target.username, target.password).map_err(map_tibero_error)?;
     if let Some(directory) = target.native_lib_dir {
         options = options.client_directory(PathBuf::from(directory));
+    }
+    if let Some(tls) = target.tls {
+        options = options.tls(tls);
     }
     let connect_timeout = Duration::from_secs(target.connect_timeout_secs);
     let pool_options = PoolOptions {

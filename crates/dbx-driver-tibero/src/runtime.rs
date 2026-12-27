@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// What to do where the vendor has no client library for this computer.
-pub const EXTERNAL_DRIVER_GUIDANCE: &str = "Install the Tibero client for this computer and set `Native Lib Dir`, \
-     or run the external Tibero driver on a Linux x86_64 computer that has the client.";
+/// What to do when a connection asks for the vendor's client library and it cannot be used.
+pub const VENDOR_CLIENT_GUIDANCE: &str =
+    "Clear `Native Lib Dir`: the built-in client connects without the vendor's library.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,21 +34,20 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Looks for the vendor client and the DSN file without loading anything.
+/// Checks the settings that name files, without loading anything. The built-in client needs none
+/// of them; the vendor's library is used only by a connection that names its directory.
 pub fn detect_runtime_status(
     config_native_lib_dir: Option<&str>,
     config_dsn_file: Option<&str>,
 ) -> TiberoRuntimeStatus {
     let dsn_file = non_empty(config_dsn_file).map(str::to_string).or_else(crate::dsn::inherited_dsn_file);
-    let library =
-        match (non_empty(config_native_lib_dir), tibero::client::loaded().and_then(|client| client.directory())) {
-            (None, Some(directory)) => tibero::client::locate(Some(directory)),
-            (directory, _) => tibero::client::locate(directory.map(Path::new)),
-        };
+    let library = non_empty(config_native_lib_dir)
+        .map(|directory| tibero::client::locate(Some(Path::new(directory))))
+        .transpose();
     let missing_dsn = dsn_file.clone().filter(|file| !Path::new(file).is_file());
     let (state, summary, guidance) = match (&library, missing_dsn) {
         (Err(error), _) => {
-            (TiberoRuntimeState::MissingNativeLibrary, format!("{error}."), EXTERNAL_DRIVER_GUIDANCE.to_string())
+            (TiberoRuntimeState::MissingNativeLibrary, format!("{error}."), VENDOR_CLIENT_GUIDANCE.to_string())
         }
         (Ok(_), Some(file)) => (
             TiberoRuntimeState::InvalidEnvironment,
@@ -56,14 +55,19 @@ pub fn detect_runtime_status(
             "Choose an existing tbdsn.tbr file, or leave the field empty to connect with host, port and database."
                 .to_string(),
         ),
-        (Ok(library), None) => {
+        (Ok(Some(library)), None) => {
             (TiberoRuntimeState::Ready, format!("Tibero client library: {}.", library.display()), String::new())
         }
+        (Ok(None), None) => (
+            TiberoRuntimeState::Ready,
+            "Built-in Tibero client. Nothing has to be installed.".to_string(),
+            String::new(),
+        ),
     };
     TiberoRuntimeStatus {
         state,
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        native_library: library.ok().map(|path| path.display().to_string()),
+        native_library: library.ok().flatten().map(|path| path.display().to_string()),
         dsn_file,
         summary,
         guidance,
@@ -76,6 +80,8 @@ mod tests {
 
     #[test]
     fn status_names_what_is_missing() {
+        assert!(detect_runtime_status(Some(" "), None).is_ready(), "the built-in client needs nothing");
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().to_str();
         let missing = detect_runtime_status(path, None);

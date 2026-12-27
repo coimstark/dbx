@@ -75,7 +75,7 @@ impl Report {
     }
 }
 
-/// Where the vendor client is: in this process, or behind the driver on `DBX_TIBERO_DRIVER_HOST`.
+/// The built-in client, the vendor's in `TIBERO_NATIVE_LIB_DIR`, or the driver on `DBX_TIBERO_DRIVER_HOST`.
 fn client_settings() -> TiberoConnectionSettings {
     TiberoConnectionSettings {
         dsn_alias: None,
@@ -326,7 +326,7 @@ async fn check_recovery(report: &mut Report, config: &ConnectionConfig) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Requires an authorized Tibero 7 instance and vendor libtbcli.so on Linux x86_64"]
+#[ignore = "Requires an authorized Tibero 7 instance"]
 async fn native_tibero_read_only() {
     // Panic text could carry a driver message, so failures below never use unwrap/expect.
     let config = match load_config() {
@@ -499,10 +499,9 @@ fn driver_messages_are_reduced_to_a_code() {
     assert_eq!(vendor_code("login as scott at 10.1.2.3 refused"), "no vendor code");
 }
 
-/// Needs the vendor client but no server: a listener shows that the client reads the address from the DSN file of
-/// this process, also for a server that was added after the first connection.
+/// Needs no server: a listener shows that the client goes to the address of the connection, also with
+/// the vendor client, which reads it from the DSN file of this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Requires the Tibero client library"]
 async fn client_reaches_every_server_in_the_process_dsn_file() {
     for _ in 0..5 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tibero::Pool;
+use tibero::{Pool, Tls};
 use tokio_util::sync::CancellationToken;
 
 use crate::dsn::{inherited_dsn_file, resolve_tibero_dsn, DEFAULT_TIBERO_PORT};
@@ -23,7 +23,7 @@ use crate::{TiberoParam, TiberoStreamItem};
 use dbx_sql_core::query_execution_sql::check_read_only;
 use dbx_types::models::connection::DatabaseType;
 
-/// Everything that is needed to connect, wherever the vendor client runs.
+/// Everything that is needed to connect, in this process or in an external driver.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub definition: String,
@@ -32,6 +32,9 @@ pub(crate) struct Target {
     pub password: String,
     #[serde(default)]
     pub native_lib_dir: Option<String>,
+    /// Not sent to an external driver: an older one would ignore it and not encrypt.
+    #[serde(skip)]
+    pub tls: Option<Tls>,
     pub connect_timeout_secs: u64,
     #[serde(default)]
     pub query_timeout_secs: Option<u64>,
@@ -46,7 +49,7 @@ pub(crate) struct Statement<'a> {
     pub timeout: Option<Duration>,
 }
 
-/// Where the vendor client runs.
+/// Where the Tibero client runs.
 enum Backend {
     /// In this process.
     Native(Pool),
@@ -113,6 +116,7 @@ pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result
         username: username.to_string(),
         password: password.to_string(),
         native_lib_dir: settings.native_lib_dir,
+        tls: tls(config)?,
         connect_timeout_secs: config.effective_connect_timeout_secs().clamp(1, 30),
         query_timeout_secs: resolve_query_timeout(Some(config.effective_query_timeout_secs()))
             .map(|timeout| timeout.as_secs()),
@@ -125,10 +129,35 @@ pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result
                             also use an SSH tunnel or a proxy. Remove one of the two."
                     .to_string());
             }
+            if target.tls.is_some() {
+                return Err("The external Tibero driver does not use the TLS settings of this connection. Turn them \
+                            off, or remove the driver host to connect from this computer."
+                    .to_string());
+            }
             Ok(TiberoClient::new(Backend::External(ExternalDriver::connect(launch, &target).await?), &target))
         }
         None => open_native(target).await,
     }
+}
+
+/// The certificate is checked unless the parameter `insecure=true` asks for encryption only.
+fn tls(config: &ConnectionConfig) -> Result<Option<Tls>, String> {
+    if !config.ssl {
+        return Ok(None);
+    }
+    let insecure = config.url_params.as_deref().unwrap_or_default().split('&').any(|part| {
+        part.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("insecure") && ["true", "yes", "1"].contains(&value.trim())
+        })
+    });
+    let authority = config.ca_cert_path.trim();
+    Ok(Some(match authority {
+        _ if insecure => Tls::Unverified,
+        "" => Tls::Verified,
+        file => Tls::Authority(
+            std::fs::read(file).map_err(|error| format!("Cannot read the CA certificate {file}: {error}"))?,
+        ),
+    }))
 }
 
 pub(crate) async fn open_native(target: Target) -> Result<TiberoClient, String> {
@@ -617,4 +646,28 @@ pub async fn explain_query(client: &TiberoClient, sql: &str, timeout: Option<Dur
     let plan = tx.run(&fetch_explain_plan_sql(statement_id), 10_000, timeout, None).await?;
     tx.rollback().await?;
     Ok(format_plan_rows(&plan.rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encryption_checks_the_server_unless_told_otherwise() {
+        let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "t", "name": "t", "db_type": "tibero", "host": "h", "port": 1, "username": "u", "password": "p",
+        }))
+        .unwrap();
+        assert_eq!(tls(&config).unwrap(), None);
+        config.ssl = true;
+        assert_eq!(tls(&config).unwrap(), Some(Tls::Verified));
+        let authority = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(authority.path(), "PEM").unwrap();
+        config.ca_cert_path = authority.path().display().to_string();
+        assert_eq!(tls(&config).unwrap(), Some(Tls::Authority(b"PEM".to_vec())));
+        config.ca_cert_path = "/no/such/ca.pem".to_string();
+        assert!(tls(&config).is_err());
+        config.url_params = Some("a=b&insecure=true".to_string());
+        assert_eq!(tls(&config).unwrap(), Some(Tls::Unverified));
+    }
 }
