@@ -615,32 +615,27 @@ pub async fn list_constraints(client: &TiberoClient, schema: &str, table: &str) 
 pub async fn list_triggers(client: &TiberoClient, schema: &str, table: &str) -> Result<Vec<TriggerInfo>, String> {
     let target_schema = if schema.trim().is_empty() { &client.default_schema } else { schema };
     let res = execute_query(client, &list_triggers_sql(target_schema, table)).await?;
-    Ok(res
-        .rows
-        .into_iter()
-        .filter_map(|row| {
-            let name = cell_str(&row, 0)?;
-            let event = cell_str(&row, 1).unwrap_or_default();
-            let timing = cell_str(&row, 2).unwrap_or_default();
-            let enabled = cell_str(&row, 3).map(|s| s.eq_ignore_ascii_case("ENABLED"));
-            let condition = cell_str(&row, 4);
-            let statement = cell_str(&row, 5);
-            Some(TriggerInfo {
-                name,
-                event,
-                timing,
-                level: None,
-                condition,
-                language: Some("PL/SQL".to_string()),
-                enabled,
-                valid: None,
-                comment: None,
-                created_at: None,
-                statement,
-                oracle_metadata: None,
-            })
-        })
-        .collect())
+    let mut triggers = Vec::new();
+    for row in res.rows {
+        let Some(name) = cell_str(&row, 0) else { continue };
+        let owner = cell_str(&row, 5).unwrap_or_else(|| target_schema.to_string());
+        let source = get_object_source(client, &owner, &name, "TRIGGER").await?;
+        triggers.push(TriggerInfo {
+            name,
+            event: cell_str(&row, 1).unwrap_or_default(),
+            timing: cell_str(&row, 2).unwrap_or_default(),
+            level: None,
+            condition: cell_str(&row, 4),
+            language: Some("PL/SQL".to_string()),
+            enabled: cell_str(&row, 3).map(|s| s.eq_ignore_ascii_case("ENABLED")),
+            valid: None,
+            comment: None,
+            created_at: None,
+            statement: (!source.is_empty()).then_some(source),
+            oracle_metadata: None,
+        });
+    }
+    Ok(triggers)
 }
 
 pub async fn get_object_source(

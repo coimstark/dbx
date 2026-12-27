@@ -10,8 +10,9 @@
 //! shell, so nothing is expanded, evaluated or placed in process arguments.
 
 use dbx_driver_tibero::{
-    begin_transaction, close, connect, execute_query, execute_query_with_options, get_columns, list_databases,
-    list_objects, list_schemas, list_tables, stream_first_result_set, test_connection, TiberoClient, TiberoStreamItem,
+    begin_transaction, close, connect, execute_query, execute_query_with_options, get_columns, get_object_source,
+    list_databases, list_objects, list_schemas, list_tables, list_triggers, stream_first_result_set, test_connection,
+    TiberoClient, TiberoStreamItem,
 };
 use dbx_types::models::connection::{ConnectionConfig, TiberoConnectionSettings};
 use std::collections::HashMap;
@@ -322,6 +323,58 @@ async fn check_schemas(report: &mut Report, config: &ConnectionConfig, client: &
     expect_text(report, client, "the default schema is not lost", current, &client.default_schema).await;
 }
 
+/// The definition of one object of each kind, and the triggers of a table. No name or text is printed.
+async fn check_definitions(report: &mut Report, client: &TiberoClient) {
+    let first = |sql: String| async move {
+        let result = execute_query(client, &sql).await.map_err(|error| vendor_code(&error))?;
+        let row = result.rows.into_iter().next();
+        Ok::<_, String>(
+            row.map(|row| (0..2).map(|ix| row[ix].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()),
+        )
+    };
+    for kind in [
+        "TABLE",
+        "VIEW",
+        "MATERIALIZED VIEW",
+        "SEQUENCE",
+        "SYNONYM",
+        "PROCEDURE",
+        "FUNCTION",
+        "PACKAGE",
+        "PACKAGE BODY",
+        "TRIGGER",
+        "TYPE",
+        "TYPE BODY",
+    ] {
+        let sql = match kind {
+            "TRIGGER" => {
+                "SELECT OWNER, TRIGGER_NAME FROM ALL_TRIGGERS WHERE TABLE_NAME IS NOT NULL AND ROWNUM <= 1".into()
+            }
+            "TYPE BODY" => format!("SELECT OWNER, NAME FROM ALL_SOURCE WHERE TYPE = '{kind}' AND ROWNUM <= 1"),
+            _ => format!(
+                "SELECT OWNER, OBJECT_NAME FROM ALL_OBJECTS WHERE OBJECT_TYPE = '{kind}' \
+                 AND OWNER NOT IN ('SYS', 'SYSCAT', 'PUBLIC') AND ROWNUM <= 1"
+            ),
+        };
+        match first(sql).await {
+            Ok(Some(object)) => {
+                let source = get_object_source(client, &object[0], &object[1], kind).await;
+                let source = source.and_then(|text| if text.is_empty() { Err("empty".into()) } else { Ok(()) });
+                report.record(&format!("definition of a {kind}"), source);
+            }
+            Ok(None) => println!("SKIP  no {kind} is visible"),
+            Err(error) => report.check(&format!("find a {kind}: {error}"), false),
+        }
+    }
+    let table = "SELECT TABLE_OWNER, TABLE_NAME FROM ALL_TRIGGERS WHERE TABLE_NAME IS NOT NULL AND ROWNUM <= 1";
+    if let Ok(Some(table)) = first(table.into()).await {
+        if let Some(triggers) = report.record("triggers of a table", list_triggers(client, &table[0], &table[1]).await)
+        {
+            report.check("a trigger has its text", triggers.iter().any(|trigger| trigger.statement.is_some()));
+        }
+    }
+}
+
 /// All of this happens on connections that go through the proxy.
 async fn check_recovery(report: &mut Report, config: &ConnectionConfig) {
     let server = (config.host.clone(), config.port);
@@ -407,6 +460,7 @@ async fn native_tibero_read_only() {
 
     report.record("health check", test_connection(&client).await);
     check_schemas(&mut report, &config, &client).await;
+    check_definitions(&mut report, &client).await;
     expect_text(&mut report, &client, "integer", "SELECT 1 FROM DUAL", "1").await;
     expect_text(
         &mut report,

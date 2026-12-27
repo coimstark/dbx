@@ -225,6 +225,8 @@ pub fn list_constraints_sql(schema: &str, table: &str) -> String {
     )
 }
 
+/// `ALL_TRIGGERS` of Tibero has no `TRIGGER_BODY`. The text is in `ALL_SOURCE`, under the owner of the
+/// trigger, which need not be the owner of the table.
 pub fn list_triggers_sql(schema: &str, table: &str) -> String {
     let owner = quote_string(&schema.to_ascii_uppercase());
     let table_name = dictionary_name(&owner, table);
@@ -234,7 +236,7 @@ pub fn list_triggers_sql(schema: &str, table: &str) -> String {
                 t.TRIGGER_TYPE AS timing, \
                 t.STATUS AS status, \
                 t.WHEN_CLAUSE AS condition, \
-                t.TRIGGER_BODY AS body \
+                t.OWNER AS trigger_owner \
          FROM ALL_TRIGGERS t \
          WHERE t.TABLE_OWNER = {owner} AND t.TABLE_NAME = {table_name} \
          ORDER BY t.TRIGGER_NAME"
@@ -249,13 +251,14 @@ pub fn object_source_sql(schema: &str, name: &str, object_type: &str) -> String 
         "VIEW" => format!(
             "SELECT TEXT AS source_text FROM ALL_VIEWS WHERE OWNER = {owner} AND VIEW_NAME = {obj_name}"
         ),
-        "PROCEDURE" | "FUNCTION" | "PACKAGE" | "PACKAGE BODY" | "TRIGGER" | "TYPE" => format!(
+        "PROCEDURE" | "FUNCTION" | "PACKAGE" | "PACKAGE BODY" | "TRIGGER" | "TYPE" | "TYPE BODY" => format!(
             "SELECT TEXT AS line_text FROM ALL_SOURCE WHERE OWNER = {owner} AND NAME = {obj_name} AND TYPE = {} ORDER BY LINE",
             quote_string(&upper_type)
         ),
+        // DDL is a reserved word in Tibero, so it cannot name the column.
         _ => format!(
-            "SELECT DBMS_METADATA.GET_DDL({}, {obj_name}, {owner}) AS ddl FROM DUAL",
-            quote_string(&upper_type)
+            "SELECT DBMS_METADATA.GET_DDL({}, {obj_name}, {owner}) AS source_text FROM DUAL",
+            quote_string(&upper_type.replace(' ', "_"))
         ),
     }
 }
@@ -380,6 +383,15 @@ mod tests {
         assert_eq!(set_current_schema_sql("h\"r"), "ALTER SESSION SET CURRENT_SCHEMA = \"H\"\"R\"");
         assert!(list_tables_sql("HR", Some("emp's")).contains("emp''s"));
         assert!(get_columns_sql("hr", "employees").contains("ALL_TAB_COLUMNS"));
+    }
+
+    #[test]
+    fn definitions_use_names_that_tibero_knows() {
+        assert!(!list_triggers_sql("hr", "T").contains("TRIGGER_BODY"));
+        let table = object_source_sql("hr", "T", "TABLE");
+        assert!(table.contains("GET_DDL('TABLE'") && !table.contains("AS ddl"), "{table}");
+        assert!(object_source_sql("hr", "M", "MATERIALIZED VIEW").contains("GET_DDL('MATERIALIZED_VIEW'"));
+        assert!(object_source_sql("hr", "T", "TYPE BODY").contains("ALL_SOURCE"));
     }
 
     #[test]
