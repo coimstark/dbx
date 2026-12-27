@@ -44,7 +44,7 @@ use crate::history::{
 use crate::models::connection::{
     ConnectionConfig, DatabaseConnectionInfo, DatabaseType, OracleConnectVariant, TransportLayerConfig,
 };
-use crate::persistence::secret_access::{SecretAccess, MASTER_PASSWORD_REQUIRED};
+use crate::persistence::secret_access::SecretAccess;
 use crate::persistence::secret_codec::{SecretCodec, SecretKeyPolicy, SecretKeyResolution, SecretKeySource};
 use crate::persistence::task_history::{
     RowCountState, TaskEndpointSnapshot, TaskHistoryStorageError, TaskItemKind, TaskItemStatus, TaskLifecycleOwner,
@@ -1872,11 +1872,11 @@ impl Storage {
                 *cache = None;
             }
         }
-        if self.uses_master_password() {
-            // Never fall back to another key: it could not open this profile.
-            return Err(MASTER_PASSWORD_REQUIRED.to_string());
-        }
+        self.check_key_place()?;
         let resolved = SecretCodec::resolve(self.secret_key_policy, self.data_dir(), allow_create)?;
+        if allow_create {
+            self.mark_own_store();
+        }
         // A fresh successful resolve supersedes any cached failure recorded
         // while the platform store was locked or unavailable, so read-only
         // callers stop serving the stale error once the provider recovers.
@@ -1944,10 +1944,6 @@ impl Storage {
         self.secret_key_policy
     }
 
-    pub(super) fn key_file_exists(&self) -> bool {
-        self.secret_key_policy.key_files(self.data_dir()).iter().any(|path| path.exists())
-    }
-
     pub(super) async fn has_encrypted_secrets(&self) -> Result<bool, String> {
         self.with_conn(|conn| {
             conn.query_row(
@@ -1960,7 +1956,7 @@ impl Storage {
         .await
     }
 
-    fn invalidate_secret_codec(&self) {
+    pub(super) fn invalidate_secret_codec(&self) {
         *self.secret_codec_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         *self.secret_key_error_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -2413,7 +2409,7 @@ impl Storage {
         }
     }
 
-    fn lock_data_migration(&self) -> Result<std::fs::File, String> {
+    pub(super) fn lock_data_migration(&self) -> Result<std::fs::File, String> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -2961,7 +2957,7 @@ impl Storage {
         .await
     }
 
-    async fn with_conn<T, F>(&self, f: F) -> Result<T, String>
+    pub(super) async fn with_conn<T, F>(&self, f: F) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
@@ -5317,6 +5313,7 @@ impl Storage {
     }
 
     pub async fn load_tunnel_profile_save_snapshot(&self) -> Result<TunnelProfileSaveSnapshot, String> {
+        self.open_secret_store_for(&format!("{TUNNEL_SECRET_NAMESPACE_PREFIX}%"), "").await?;
         let storage = self.clone();
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred).map_err(|e| e.to_string())?;
@@ -7801,6 +7798,7 @@ async fn load_plugin_connection_secrets(
     storage: &Storage,
     connection_id: &str,
 ) -> Result<HashMap<String, String>, String> {
+    storage.open_secret_store_for(connection_id, PLUGIN_CONNECTION_SECRET_PREFIX).await?;
     let connection_id = connection_id.to_string();
     let secret_storage = storage.clone();
     storage
@@ -9830,36 +9828,61 @@ impl Storage {
 
 impl Storage {
     pub async fn get_secret(&self, connection_id: &str, key: &str) -> Result<Option<String>, String> {
-        let connection_id = connection_id.to_string();
-        let key = key.to_string();
-        let result = self
-            .with_conn({
-                let connection_id = connection_id.clone();
-                let key = key.clone();
-                move |conn| {
-                    conn.query_row(
-                        "SELECT secret, secret_enc FROM connection_secrets WHERE connection_id = ?1 AND key = ?2",
-                        params![connection_id, key],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())
-                }
-            })
-            .await?;
-        let Some((legacy, encrypted)) = result else {
+        let was_open = self.cached_secret_codec().is_some();
+        let Some((legacy, mut encrypted)) = self.stored_secret(connection_id, key).await? else {
             return Ok(None);
         };
-        if let Some(encrypted) = encrypted.filter(|value| !value.is_empty()) {
-            return self.open_secret_store().await?.decrypt(&connection_id, &key, &encrypted).map(Some);
+        if encrypted.is_some() {
+            let codec = self.open_secret_store().await?;
+            if !was_open {
+                // Opening the store may have encrypted its records with another key.
+                encrypted = self.stored_secret(connection_id, key).await?.and_then(|(_, encrypted)| encrypted);
+            }
+            return encrypted.map(|encrypted| codec.decrypt(connection_id, key, &encrypted)).transpose();
         }
         if !legacy.is_empty() {
             // Read old plaintext rows during migration and opportunistically
             // rewrite them in the new envelope format.
-            self.set_secret(&connection_id, &key, &legacy).await?;
+            self.set_secret(connection_id, key, &legacy).await?;
             return Ok(Some(legacy));
         }
         Ok(None)
+    }
+
+    /// A record as it is stored: the plaintext of an earlier version, and the encrypted value.
+    async fn stored_secret(&self, connection_id: &str, key: &str) -> Result<Option<(String, Option<String>)>, String> {
+        let (connection_id, key) = (connection_id.to_string(), key.to_string());
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT secret, NULLIF(secret_enc, '') FROM connection_secrets WHERE connection_id = ?1 AND key = ?2",
+                params![connection_id, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Opens the store if one of these records needs it, for a caller that then reads and
+    /// decrypts them in one transaction and cannot wait for the user there.
+    async fn open_secret_store_for(&self, connection_id: &str, key_prefix: &str) -> Result<(), String> {
+        let (connection_id, keys) = (connection_id.to_string(), format!("{key_prefix}%"));
+        let needed = self
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM connection_secrets
+                     WHERE connection_id LIKE ?1 AND key LIKE ?2 AND IFNULL(secret_enc, '') <> '')",
+                    params![connection_id, keys],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await?;
+        if needed {
+            self.open_secret_store().await?;
+        }
+        Ok(())
     }
 
     pub async fn set_secret(&self, connection_id: &str, key: &str, secret: &str) -> Result<(), String> {

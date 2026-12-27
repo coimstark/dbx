@@ -33,6 +33,9 @@ const KEYRING_TARGET: &str = "default";
 pub enum SecretKeyPolicy {
     PlatformDefault,
     ManagedDataDir,
+    /// Like `ManagedDataDir`, and the profile may have a master password. A key
+    /// that an earlier version kept in the platform's store is replaced once.
+    ProfileStore,
     ExternalOnly,
     #[cfg(any(test, feature = "test-support"))]
     TestDataDir,
@@ -151,27 +154,6 @@ impl SecretCodec {
             .ok_or_else(|| "SECRET_KEY_INVALID".to_string())
     }
 
-    /// Puts this key where [`SecretKeyPolicy::PlatformDefault`] finds it. A
-    /// different key that is already there belongs to other data and stays.
-    pub(super) fn persist_in_platform_store(self) -> Result<(), String> {
-        let stored = Self::resolve_platform_default(default_key_path(), false, |_| platform_keyring_codec(Some(self)))
-            .map(|resolved| resolved.codec);
-        let stored = match stored {
-            #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
-            Err(error) if error == "KEY_PROVIDER_UNAVAILABLE" => {
-                write_key_file(&default_key_path().ok_or(error)?, false, self)?
-            }
-            other => other?,
-        };
-        if stored.key == self.key {
-            Ok(())
-        } else {
-            Err("The credential store already holds the key of another profile, so this profile has to keep its \
-                 master password"
-                .to_string())
-        }
-    }
-
     /// Build a codec from a high-entropy passphrase using Argon2id.
     pub fn from_passphrase(passphrase: &str) -> Result<Self, String> {
         if passphrase.is_empty() {
@@ -226,7 +208,9 @@ impl SecretCodec {
         }
 
         match policy {
-            SecretKeyPolicy::ManagedDataDir => Self::resolve_managed_data_dir(data_dir, allow_create),
+            SecretKeyPolicy::ManagedDataDir | SecretKeyPolicy::ProfileStore => {
+                Self::resolve_managed_data_dir(data_dir, allow_create)
+            }
             SecretKeyPolicy::ExternalOnly => Err("MISSING_EXTERNAL_KEY".to_string()),
             #[cfg(any(test, feature = "test-support"))]
             SecretKeyPolicy::TestDataDir => Self::resolve_managed_data_dir(data_dir, allow_create),
@@ -336,7 +320,11 @@ impl SecretCodec {
     }
 
     pub(crate) fn persist_managed_data_dir_key(&self, data_dir: &std::path::Path) -> Result<(), String> {
-        let path = managed_key_path(data_dir);
+        self.persist_key_file(&managed_key_path(data_dir))
+    }
+
+    /// Writes the key for the owner only. A different key that is already there stays.
+    pub(super) fn persist_key_file(&self, path: &std::path::Path) -> Result<(), String> {
         let parent = path.parent().ok_or_else(|| "KEY_FILE_UNAVAILABLE".to_string())?;
         std::fs::create_dir_all(parent).map_err(|_| "KEY_FILE_UNAVAILABLE".to_string())?;
         #[cfg(unix)]
@@ -345,14 +333,14 @@ impl SecretCodec {
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| "KEY_FILE_UNAVAILABLE".to_string())?;
         }
-        let persisted = write_key_file(&path, true, *self)?;
+        let persisted = write_key_file(path, true, *self)?;
         if persisted.key != self.key {
             return Err("SECRET_KEY_MISMATCH".to_string());
         }
-        secure_managed_key_permissions(&path)
+        secure_managed_key_permissions(path)
     }
 
-    fn read_key_file(path: &std::path::Path, reject_symlink: bool) -> Result<Self, String> {
+    pub(super) fn read_key_file(path: &std::path::Path, reject_symlink: bool) -> Result<Self, String> {
         let metadata = if reject_symlink { path.symlink_metadata() } else { path.metadata() }
             .map_err(|_| "KEY_FILE_UNAVAILABLE".to_string())?;
         if (reject_symlink && metadata.file_type().is_symlink()) || !metadata.is_file() {
