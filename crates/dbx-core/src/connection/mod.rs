@@ -1528,6 +1528,7 @@ pub fn database_connection_config_with_catalog(
             db_config.db_type,
             DatabaseType::Oracle
                 | DatabaseType::Dameng
+                | DatabaseType::Tibero
                 | DatabaseType::MongoDb
                 | DatabaseType::OceanbaseOracle
                 | DatabaseType::CloudflareD1
@@ -13976,7 +13977,9 @@ sleep 30
 
     #[test]
     fn connection_root_schema_databases_keep_the_configured_database() {
-        for database_type in [DatabaseType::Oracle, DatabaseType::Dameng, DatabaseType::OceanbaseOracle] {
+        for database_type in
+            [DatabaseType::Oracle, DatabaseType::Dameng, DatabaseType::OceanbaseOracle, DatabaseType::Tibero]
+        {
             let mut config = mysql_config(Some("tenant_service"));
             config.db_type = database_type;
 
@@ -13995,6 +13998,13 @@ sleep 30
             super::base_pool_key_for(Some(DatabaseType::Oracle), "oracle-conn", Some("ORCLPDB1"), false),
             "oracle-conn"
         );
+    }
+
+    #[test]
+    fn tibero_shares_one_pool_between_all_schemas() {
+        for requested in [None, Some("tenant_service"), Some("APP"), Some("REPORTING")] {
+            assert_eq!(super::base_pool_key_for(Some(DatabaseType::Tibero), "tb", requested, false), "tb");
+        }
     }
 
     #[test]

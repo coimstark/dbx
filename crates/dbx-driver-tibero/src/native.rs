@@ -124,8 +124,12 @@ pub(crate) async fn run<'a>(
 }
 
 /// Starts a query whose rows are read later, without any limit on their number.
-pub(crate) async fn start(pool: Pool, sql: &str, timeout: Option<Duration>) -> Result<RowStream<'static>, String> {
-    build_query(sql, &[], timeout, Limits::unlimited())?.fetch(pool).await.map_err(map_tibero_error)
+pub(crate) async fn start<'a>(
+    executor: impl Executor<'a>,
+    sql: &str,
+    timeout: Option<Duration>,
+) -> Result<RowStream<'a>, String> {
+    build_query(sql, &[], timeout, Limits::unlimited())?.fetch(executor).await.map_err(map_tibero_error)
 }
 
 /// Passes on the columns, also of an empty result, and then the rows until `on_item` wants no more.

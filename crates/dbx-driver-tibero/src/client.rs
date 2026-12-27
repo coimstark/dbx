@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use crate::models::connection::ConnectionConfig;
 use crate::native::{self, map_tibero_error};
 use crate::sql_catalog::{
     explain_plan_sql, fetch_explain_plan_sql, format_plan_rows, get_columns_sql, list_constraints_sql,
-    list_databases_sql, list_foreign_keys_sql, list_indexes_sql, list_objects_sql, list_tables_sql, list_triggers_sql,
-    object_source_sql,
+    list_foreign_keys_sql, list_indexes_sql, list_objects_sql, list_schemas_sql, list_tables_sql, list_triggers_sql,
+    object_source_sql, set_current_schema_sql,
 };
 use crate::types::{
     ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, IndexInfo, ObjectInfo, QueryResult, TableInfo,
@@ -60,6 +61,8 @@ enum Backend {
 struct TiberoClientInner {
     backend: Backend,
     query_timeout: Option<Duration>,
+    /// Whether a connection of the pool may be left in another schema than the default one.
+    schema_changed: AtomicBool,
 }
 
 /// Asynchronous Tibero client. Every function below behaves the same with both backends.
@@ -67,6 +70,10 @@ struct TiberoClientInner {
 pub struct TiberoClient {
     inner: Arc<TiberoClientInner>,
     pub default_schema: String,
+    /// The schema of names without one, when it is not the default one.
+    schema: Option<String>,
+    /// `DB_NAME` of the server, the only database of a connection.
+    database: String,
     pub dsn_alias: String,
     pub read_only: bool,
 }
@@ -122,7 +129,7 @@ pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result
             .map(|timeout| timeout.as_secs()),
         read_only: config.read_only,
     };
-    match external::launch(settings.driver_host.as_deref())? {
+    let mut client = match external::launch(settings.driver_host.as_deref())? {
         Some(launch) => {
             if host != config.host.trim() {
                 return Err("The external Tibero driver connects from its own computer, so this connection cannot \
@@ -134,10 +141,12 @@ pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result
                             off, or remove the driver host to connect from this computer."
                     .to_string());
             }
-            Ok(TiberoClient::new(Backend::External(ExternalDriver::connect(launch, &target).await?), &target))
+            TiberoClient::new(Backend::External(ExternalDriver::connect(launch, &target).await?), &target)
         }
-        None => open_native(target).await,
-    }
+        None => open_native(target).await?,
+    };
+    client.database = if database.trim().is_empty() { client.dsn_alias.clone() } else { database.to_string() };
+    Ok(client)
 }
 
 /// The certificate is checked unless the parameter `insecure=true` asks for encryption only.
@@ -169,11 +178,42 @@ impl TiberoClient {
     fn new(backend: Backend, target: &Target) -> Self {
         let query_timeout = target.query_timeout_secs.map(Duration::from_secs);
         Self {
-            inner: Arc::new(TiberoClientInner { backend, query_timeout }),
+            inner: Arc::new(TiberoClientInner { backend, query_timeout, schema_changed: AtomicBool::new(false) }),
             default_schema: target.username.to_ascii_uppercase(),
+            schema: None,
+            database: String::new(),
             dsn_alias: target.dsn_alias.clone(),
             read_only: target.read_only,
         }
+    }
+
+    /// The same client, whose statements find names without a schema in this one.
+    ///
+    /// An external driver does not change its schema: its protocol has no way to ask for it.
+    pub fn in_schema(&self, schema: Option<&str>) -> Self {
+        let schema = schema.map(str::trim).filter(|schema| !schema.is_empty());
+        let schema = schema.filter(|schema| !schema.eq_ignore_ascii_case(&self.default_schema));
+        Self { schema: schema.map(str::to_string), ..self.clone() }
+    }
+
+    /// The statement that a connection of the pool needs first. The pool keeps the settings of
+    /// its connections, so after the first change every use says which schema it wants.
+    fn schema_sql(&self) -> Option<String> {
+        if self.schema.is_some() {
+            self.inner.schema_changed.store(true, Ordering::SeqCst);
+        } else if !self.inner.schema_changed.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(set_current_schema_sql(self.schema.as_deref().unwrap_or(&self.default_schema)))
+    }
+
+    /// A connection of the pool that is in the schema of this client.
+    async fn connection(&self, pool: &Pool) -> Result<tibero::Connection, String> {
+        let mut connection = pool.acquire().await.map_err(map_tibero_error)?;
+        if let Some(sql) = self.schema_sql() {
+            tibero::query(sql).execute(&mut connection).await.map_err(map_tibero_error)?;
+        }
+        Ok(connection)
     }
 
     /// Whether statements run in a driver process instead of this one.
@@ -226,7 +266,15 @@ pub async fn execute_query_with_options(
     let timeout = timeout.or(client.inner.query_timeout);
     let statement = Statement { sql, params, max_rows: max_rows.unwrap_or(MAX_ROWS), timeout };
     match &client.inner.backend {
-        Backend::Native(pool) => native::run(pool, &statement, cancel.as_ref()).await,
+        Backend::Native(pool) => {
+            let cancel = cancel.unwrap_or_default();
+            let mut connection = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
+                connection = client.connection(pool) => connection?,
+            };
+            native::run(&mut connection, &statement, Some(&cancel)).await
+        }
         Backend::External(driver) => driver.run(&statement, cancel).await,
     }
 }
@@ -251,10 +299,15 @@ where
     };
     match &client.inner.backend {
         Backend::Native(pool) => {
+            let mut connection = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
+                connection = client.connection(pool) => connection?,
+            };
             let stream = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
-                stream = native::start(pool.clone(), sql, client.inner.query_timeout) => stream?,
+                stream = native::start(&mut connection, sql, client.inner.query_timeout) => stream?,
             };
             native::read_stream(stream, &cancel, on_item).await
         }
@@ -280,7 +333,13 @@ const TRANSACTION_ENDED: &str = "The Tibero transaction has already ended";
 
 pub async fn begin_transaction(client: &TiberoClient) -> Result<TiberoTransaction, String> {
     let tx = match &client.inner.backend {
-        Backend::Native(pool) => OpenTransaction::Native(pool.begin().await.map_err(map_tibero_error)?),
+        Backend::Native(pool) => {
+            let mut tx = pool.begin().await.map_err(map_tibero_error)?;
+            if let Some(sql) = client.schema_sql() {
+                tibero::query(sql).execute(&mut tx).await.map_err(map_tibero_error)?;
+            }
+            OpenTransaction::Native(tx)
+        }
         Backend::External(driver) => OpenTransaction::External(driver.begin().await?),
     };
     Ok(TiberoTransaction { client: client.clone(), tx: Some(tx) })
@@ -336,16 +395,11 @@ fn cell_i32(row: &[serde_json::Value], idx: usize) -> Option<i32> {
 }
 
 pub async fn list_databases(client: &TiberoClient) -> Result<Vec<DatabaseInfo>, String> {
-    let res = execute_query(client, list_databases_sql()).await?;
-    Ok(res
-        .rows
-        .into_iter()
-        .filter_map(|row| cell_str(&row, 0).map(|name| DatabaseInfo { name, ..Default::default() }))
-        .collect())
+    Ok(vec![DatabaseInfo { name: client.database.clone(), ..Default::default() }])
 }
 
 pub async fn list_schemas(client: &TiberoClient) -> Result<Vec<String>, String> {
-    let res = execute_query(client, list_databases_sql()).await?;
+    let res = execute_query(client, list_schemas_sql()).await?;
     Ok(res.rows.into_iter().filter_map(|row| cell_str(&row, 0)).collect())
 }
 

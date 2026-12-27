@@ -10,8 +10,8 @@
 //! shell, so nothing is expanded, evaluated or placed in process arguments.
 
 use dbx_driver_tibero::{
-    begin_transaction, close, connect, execute_query, execute_query_with_options, get_columns, list_objects,
-    list_schemas, list_tables, stream_first_result_set, test_connection, TiberoClient, TiberoStreamItem,
+    begin_transaction, close, connect, execute_query, execute_query_with_options, get_columns, list_databases,
+    list_objects, list_schemas, list_tables, stream_first_result_set, test_connection, TiberoClient, TiberoStreamItem,
 };
 use dbx_types::models::connection::{ConnectionConfig, TiberoConnectionSettings};
 use std::collections::HashMap;
@@ -272,6 +272,56 @@ async fn check_lost_driver(report: &mut Report, client: &TiberoClient) {
     report.record("a new driver process takes over", execute_query(client, one).await);
 }
 
+/// A schema is a user of the one database that the connection names. No name is printed.
+async fn check_schemas(report: &mut Report, config: &ConnectionConfig, client: &TiberoClient) {
+    let databases = list_databases(client).await.unwrap_or_default();
+    let names: Vec<_> = databases.iter().map(|database| Some(database.name.as_str())).collect();
+    report.check("the configured database is the only one", names == [config.database.as_deref()]);
+    let Some(schemas) = report.record("list schemas", list_schemas(client).await) else { return };
+    let others: Vec<_> = schemas.iter().filter(|schema| **schema != client.default_schema).take(3).collect();
+    report.check("there are other schemas", !others.is_empty());
+    report.check("the user has a schema", schemas.contains(&client.default_schema));
+    if let Some(schema) = others.first() {
+        let config = ConnectionConfig { database: Some(schema.to_string()), ..config.clone() };
+        let refused = connect(&config, &config.host, config.port).await.err();
+        report.check("a schema is no DB_NAME to the server", refused.is_some_and(|m| m.contains("DB_NAME")));
+    }
+    if client.is_external() {
+        return;
+    }
+    let current = dbx_driver_tibero::sql_catalog::current_schema_sql();
+    for schema in &others {
+        let other = client.in_schema(Some(schema));
+        expect_text(report, &other, "a query runs in its schema", current, schema).await;
+        let mut streamed = Vec::new();
+        let result = stream_first_result_set(&other, current, None, None, |item| {
+            if let TiberoStreamItem::Row(row) = item {
+                streamed.push(row[0].clone());
+            }
+            Ok(())
+        })
+        .await;
+        report.record("stream in a schema", result);
+        report.check("a stream runs in its schema", streamed == [schema.as_str()]);
+        if let Some(mut tx) = report.record("a transaction in a schema", begin_transaction(&other).await) {
+            let row = tx.execute(current, 1).await.ok().and_then(|result| result.rows.into_iter().next());
+            report.check("a transaction runs in its schema", row.is_some_and(|row| row[0] == schema.as_str()));
+            report.record("end it", tx.rollback().await);
+        }
+    }
+    // More statements than the pool has connections, so that every one of them is used again.
+    let all = futures_util::future::join_all((0..16).map(|turn| {
+        let schema = others.get(turn % (others.len() + 1)).map(|schema| schema.as_str());
+        let client = client.in_schema(schema);
+        async move {
+            let found = single_text(&client, current).await;
+            found.as_deref() == Ok(schema.unwrap_or(&client.default_schema))
+        }
+    }));
+    report.check("statements at the same time keep their schemas", all.await.into_iter().all(|right| right));
+    expect_text(report, client, "the default schema is not lost", current, &client.default_schema).await;
+}
+
 /// All of this happens on connections that go through the proxy.
 async fn check_recovery(report: &mut Report, config: &ConnectionConfig) {
     let server = (config.host.clone(), config.port);
@@ -356,6 +406,7 @@ async fn native_tibero_read_only() {
     };
 
     report.record("health check", test_connection(&client).await);
+    check_schemas(&mut report, &config, &client).await;
     expect_text(&mut report, &client, "integer", "SELECT 1 FROM DUAL", "1").await;
     expect_text(
         &mut report,
@@ -438,7 +489,6 @@ async fn native_tibero_read_only() {
     check_recovery(&mut report, &config).await;
     report.record("first pool still works", test_connection(&client).await);
 
-    report.record("list schemas", list_schemas(&client).await.map(drop));
     let schema = client.default_schema.clone();
     report.record("list tables", list_tables(&client, &schema, None).await.map(drop));
     report.record("list objects", list_objects(&client, &schema).await.map(drop));

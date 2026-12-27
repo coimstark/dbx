@@ -58,8 +58,14 @@ fn strip_leading_comments(mut input: &str) -> &str {
     }
 }
 
-pub fn list_databases_sql() -> &'static str {
+/// A schema of Tibero is a user. The database is the one that the connection names.
+pub fn list_schemas_sql() -> &'static str {
     "SELECT USERNAME AS name FROM ALL_USERS ORDER BY USERNAME"
+}
+
+/// Names that are written without a schema belong to this one from now on, as in [`list_tables_sql`].
+pub fn set_current_schema_sql(schema: &str) -> String {
+    format!("ALTER SESSION SET CURRENT_SCHEMA = {}", quote_ident(&schema.to_ascii_uppercase()))
 }
 
 pub fn current_schema_sql() -> &'static str {
@@ -371,6 +377,7 @@ mod tests {
     #[test]
     fn identifier_and_dictionary_sql_escape_safely() {
         assert_eq!(quote_ident("my\"col"), "\"my\"\"col\"");
+        assert_eq!(set_current_schema_sql("h\"r"), "ALTER SESSION SET CURRENT_SCHEMA = \"H\"\"R\"");
         assert!(list_tables_sql("HR", Some("emp's")).contains("emp''s"));
         assert!(get_columns_sql("hr", "employees").contains("ALL_TAB_COLUMNS"));
     }
@@ -380,7 +387,7 @@ mod tests {
         use dbx_sql_core::query_execution_sql::check_read_only;
         use dbx_types::models::connection::DatabaseType::Tibero;
         let reads = [
-            list_databases_sql().to_string(),
+            list_schemas_sql().to_string(),
             current_schema_sql().to_string(),
             list_tables_sql("APP", Some("T")),
             list_objects_sql("APP"),

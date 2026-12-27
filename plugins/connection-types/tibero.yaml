@@ -9,7 +9,7 @@ label: Tibero
 dialect: Tibero
 runtimeMode: native
 mcpMode: direct
-singleConnectionPool: false
+singleConnectionPool: true
 metadataConnectionScoped: false
 skipTcpProbe: true
 defaultPort: 8629

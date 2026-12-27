@@ -2477,7 +2477,7 @@ async fn do_execute_typed(
             .await
         }
         PoolKind::Tibero(client) => {
-            let client = client.clone();
+            let client = client.in_schema(schema);
             let max_rows = options.max_rows;
             db::tibero::execute_query_with_options(&client, sql, &[], max_rows, query_timeout, cancel_token).await
         }
@@ -6872,7 +6872,7 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
             return result.map_err(QueryExecutionError::Agent);
         }
         Some(BatchTransactionPath::Tibero(client)) => {
-            db::tibero::execute_transaction(&client, statements, operation_budget.query_timeout)
+            db::tibero::execute_transaction(&client.in_schema(schema), statements, operation_budget.query_timeout)
                 .await
                 .map(|affected_rows| db::QueryResult {
                     affected_rows,
@@ -7778,7 +7778,9 @@ async fn begin_transaction_session(
             (TxnConnection::Mysql(Some(conn)), probe_pool_key.clone())
         }
         TxnPoolHandle::Tibero(client) => {
-            let tx = db::tibero::begin_transaction(&client).await.map_err(|e| format!("BEGIN failed: {e}"))?;
+            let tx = db::tibero::begin_transaction(&client.in_schema(schema))
+                .await
+                .map_err(|e| format!("BEGIN failed: {e}"))?;
             (TxnConnection::Tibero(Box::new(tx)), probe_pool_key.clone())
         }
         TxnPoolHandle::Agent => {

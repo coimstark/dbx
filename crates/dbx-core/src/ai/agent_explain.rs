@@ -111,7 +111,7 @@ pub async fn get_agent_explain_info_core_with_execution_id(
         let pool = pool_handle.as_ref().ok_or_else(|| "Connection not found".to_string())?;
         match pool {
             PoolKind::Agent(client) => ExplainTarget::Agent(client.clone()),
-            PoolKind::Tibero(client) => ExplainTarget::Tibero(client.clone()),
+            PoolKind::Tibero(client) => ExplainTarget::Tibero(client.in_schema(schema)),
             PoolKind::ExternalDriver { config, session, .. } => {
                 ExplainTarget::External { config: config.clone(), session: session.clone() }
             }

@@ -182,6 +182,7 @@ fn identifies_single_connection_pool_types() {
     assert!(is_single_connection_pool(&DatabaseType::MongoDb));
     assert!(is_single_connection_pool(&DatabaseType::Oracle));
     assert!(is_single_connection_pool(&DatabaseType::Dameng));
+    assert!(is_single_connection_pool(&DatabaseType::Tibero));
     assert!(is_single_connection_pool(&DatabaseType::Access));
     assert!(is_single_connection_pool(&DatabaseType::Yashandb));
     assert!(is_single_connection_pool(&DatabaseType::Firebird));
