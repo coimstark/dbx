@@ -2036,7 +2036,7 @@ fn build_sampling_select_sql(
             DatabaseType::ClickHouse => {
                 format!("SELECT {select_columns} FROM {table} ORDER BY rand() LIMIT {sample_size}")
             }
-            DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng => {
+            DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle | DatabaseType::Dameng => {
                 format!("SELECT {select_columns} FROM (SELECT {select_columns} FROM {table} ORDER BY DBMS_RANDOM.VALUE) WHERE ROWNUM <= {sample_size}")
             }
             DatabaseType::Iris => {
@@ -2134,7 +2134,7 @@ fn build_sampling_select_sql(
                 DatabaseType::ClickHouse => {
                     format!("SELECT {select_columns} FROM {table} ORDER BY rand() LIMIT {random_count}")
                 }
-                DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng => {
+                DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle | DatabaseType::Dameng => {
                     build_limited_sampling_select_sql(
                         database_type,
                         &table,

@@ -9740,6 +9740,7 @@ async fn list_objects_once(
     let pool = clone_metadata_pool(state, &pool_key).await.ok_or("Pool not found")?;
 
     match &pool {
+        PoolKind::Tibero(client) => db::tibero::list_objects(client, schema).await.map(unpaged_object_list),
         PoolKind::Mysql(p, mode) => {
             // Note: mysql and ob_oracle take different second args (database vs schema)
             if *mode == MysqlMode::OceanBaseOracle {
@@ -9951,6 +9952,7 @@ async fn list_completion_objects_once(
 
     let pool = clone_metadata_pool(state, &pool_key).await.ok_or("Pool not found")?;
     match &pool {
+        PoolKind::Tibero(client) => db::tibero::list_objects(client, schema).await.map(filter_completion_objects),
         PoolKind::Mysql(p, mode) if *mode != MysqlMode::OceanBaseOracle => {
             db::mysql::list_completion_objects(p, database).await
         }
@@ -12235,6 +12237,7 @@ struct TableDdlOptions {
     include_partitions: bool,
     portable_oracle: bool,
     include_sqlserver_temporal: bool,
+    include_tibero_indexes: bool,
 }
 
 impl TableDdlOptions {
@@ -12243,30 +12246,35 @@ impl TableDdlOptions {
         include_partitions: false,
         portable_oracle: false,
         include_sqlserver_temporal: false,
+        include_tibero_indexes: true,
     };
     const RELATION_EXPORT: Self = Self {
         include_postgres_access: false,
         include_partitions: false,
         portable_oracle: true,
         include_sqlserver_temporal: false,
+        include_tibero_indexes: true,
     };
     const TRANSFER: Self = Self {
         include_postgres_access: false,
         include_partitions: false,
         portable_oracle: true,
         include_sqlserver_temporal: false,
+        include_tibero_indexes: false,
     };
     const EXPORT: Self = Self {
         include_postgres_access: false,
         include_partitions: true,
         portable_oracle: true,
         include_sqlserver_temporal: false,
+        include_tibero_indexes: true,
     };
     const DISPLAY: Self = Self {
         include_postgres_access: true,
         include_partitions: true,
         portable_oracle: false,
         include_sqlserver_temporal: true,
+        include_tibero_indexes: true,
     };
 }
 
@@ -12891,6 +12899,9 @@ async fn get_table_ddl_once(
         }
         PoolKind::Sqlite(p) => sqlite_ddl(p, schema, table).await,
         PoolKind::Rqlite(client) => db::rqlite_driver::table_ddl(client, table).await,
+        PoolKind::Tibero(client) if options.include_tibero_indexes => {
+            db::tibero::get_table_ddl(client, schema, table).await
+        }
         PoolKind::Tibero(client) => db::tibero::get_object_source(client, schema, table, "TABLE").await,
         PoolKind::Turso(client) => db::turso_driver::table_ddl(client, table).await,
         PoolKind::CloudflareD1(client) => db::cloudflare_d1_driver::table_ddl(client, table).await,

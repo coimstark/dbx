@@ -81,6 +81,7 @@ pub fn build_table_structure_change_sql_plan(
     mut options: TableStructureSqlOptions,
     starrocks: Option<StarRocksAlterOptions>,
 ) -> TableStructureSqlPlan {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     if options.oracle_constraint_changes.is_some() {
         return oracle_constraints::build_changes(options).into();
     }

@@ -314,12 +314,17 @@ pub(super) async fn prepare_table_ddl(
             )
         }
     } else {
+        // The rest of the plan reads Tibero as Oracle; only its column types differ.
+        let connected_target_type = match state.configs.read().await.get(&request.target_connection_id) {
+            Some(config) if config.db_type == DatabaseType::Tibero => DatabaseType::Tibero,
+            _ => *target_db_type,
+        };
         generate_create_table_ddl_with_source_profile(
             columns,
             target_table,
             &request.source_schema,
             &request.target_schema,
-            target_db_type,
+            &connected_target_type,
             source_db_type,
             source_driver_profile.as_deref(),
             table_comment,

@@ -646,6 +646,7 @@ pub fn build_drop_table_child_object_sql(options: DropTableChildObjectSqlOptions
                         | DatabaseType::Vastbase
                         | DatabaseType::Kingbase
                         | DatabaseType::Oracle
+                        | DatabaseType::Tibero
                         | DatabaseType::Dameng
                         | DatabaseType::OceanbaseOracle
                         | DatabaseType::Iris
@@ -1081,6 +1082,11 @@ pub fn build_duplicate_table_structure_sql(options: DuplicateTableStructureSqlOp
     // `SELECT ... INTO` copies the IDENTITY property but not constraints, so the cloned table
     // would silently lose its primary key (t8y2/dbx#8931). Recreate it from the source metadata.
     let mut constraint_sql = Vec::new();
+    if options.database_type == Some(DatabaseType::Tibero) && !options.primary_key_columns.is_empty() {
+        let quote = |column: &String| quote_table_identifier(options.database_type, column);
+        let key_columns = options.primary_key_columns.iter().map(quote).collect::<Vec<_>>().join(", ");
+        constraint_sql.push(format!("ALTER TABLE {target} ADD PRIMARY KEY ({key_columns})"));
+    }
     if options.database_type == Some(DatabaseType::SqlServer) && !options.primary_key_columns.is_empty() {
         let raw_constraint_name: String = match options.primary_key_constraint_name.as_deref() {
             Some(name) => name.to_string(),
@@ -1151,7 +1157,8 @@ pub fn build_copy_table_data_sql(options: CopyTableDataSqlOptions) -> String {
     // The unquoted Oracle clone DDL creates the target columns case-folded while the source
     // keeps its exact stored spelling, so the INSERT target list must reference the folded
     // forms and the SELECT list keeps reading the source exactly.
-    let target_column_list = if options.normalize_new_target_name && options.database_type == Some(DatabaseType::Oracle)
+    let target_column_list = if options.normalize_new_target_name
+        && matches!(options.database_type, Some(DatabaseType::Oracle | DatabaseType::Tibero))
     {
         columns
             .iter()
@@ -1519,7 +1526,11 @@ fn is_oracle_like_rename(database_type: DatabaseType) -> bool {
     // OceanBase Oracle 模式同样接受该语法。
     matches!(
         database_type,
-        DatabaseType::Oracle | DatabaseType::Dameng | DatabaseType::OceanbaseOracle | DatabaseType::Oscar
+        DatabaseType::Oracle
+            | DatabaseType::Tibero
+            | DatabaseType::Dameng
+            | DatabaseType::OceanbaseOracle
+            | DatabaseType::Oscar
     )
 }
 
@@ -1552,7 +1563,7 @@ fn supports_duplicate_table_comment(database_type: DatabaseType) -> bool {
 }
 
 fn uses_false_predicate_duplicate_structure(database_type: DatabaseType) -> bool {
-    matches!(database_type, DatabaseType::Oracle | DatabaseType::Dameng | DatabaseType::Iris)
+    matches!(database_type, DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::Dameng | DatabaseType::Iris)
 }
 
 fn sqlserver_string(value: &str) -> String {
@@ -1630,7 +1641,9 @@ fn qualified_duplicate_target_name(
     // Oracle's clone DDL creates plain identifiers unquoted (uppercase fold). Other types,
     // including Dameng's quoted structured CREATE TABLE, preserve the requested spelling.
     let target = match database_type {
-        Some(DatabaseType::Oracle) => crate::table_structure_sql::oracle_new_object_reference(name),
+        Some(DatabaseType::Oracle | DatabaseType::Tibero) => {
+            crate::table_structure_sql::oracle_new_object_reference(name)
+        }
         _ => return qualified_name_with_quote(database_type, schema, name, identifier_quote),
     };
     if schema.is_some_and(|schema| !schema.is_empty()) {

@@ -468,6 +468,7 @@ pub fn prepare_data_grid_save_for_driver_profile(
     mut options: DataGridSaveStatementOptions,
     driver_profile: Option<&str>,
 ) -> DataGridSavePreparation {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     if crate::sql_dialect::is_tdengine_jdbc(options.database_type, driver_profile) {
         options.database_type = Some(DatabaseType::Tdengine);
     }
@@ -528,7 +529,8 @@ pub fn supports_relational_copy_predicates(database_type: Option<DatabaseType>) 
     !matches!(database_type, Some(DatabaseType::Neo4j | DatabaseType::Tdengine | DatabaseType::MongoDb))
 }
 
-pub fn build_data_grid_copy_update_statements(options: DataGridCopyUpdateStatementOptions) -> Vec<String> {
+pub fn build_data_grid_copy_update_statements(mut options: DataGridCopyUpdateStatementOptions) -> Vec<String> {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     if !supports_relational_copy_predicates(options.database_type) {
         return Vec::new();
     }
@@ -649,7 +651,8 @@ pub fn build_data_grid_copy_update_statements(options: DataGridCopyUpdateStateme
     statements
 }
 
-pub fn build_data_grid_copy_insert_statement(options: DataGridCopyInsertStatementOptions) -> Option<String> {
+pub fn build_data_grid_copy_insert_statement(mut options: DataGridCopyInsertStatementOptions) -> Option<String> {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     // Only direct copy has no quote preference. Configurable extractors apply
     // their own formatter to the original, fully delimited references.
     let omit_optional_quotes = options.database_type == Some(DatabaseType::SapHana);
@@ -927,7 +930,8 @@ pub(crate) fn build_data_grid_copy_insert_statements_with_formatters(
     Some(statements)
 }
 
-pub fn build_data_grid_context_filter_condition(options: DataGridContextFilterConditionOptions) -> Option<String> {
+pub fn build_data_grid_context_filter_condition(mut options: DataGridContextFilterConditionOptions) -> Option<String> {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     if !supports_data_grid_context_filter_mode(options.database_type, options.mode) {
         return None;
     }
@@ -1383,7 +1387,8 @@ pub fn build_data_grid_count_sql(options: DataGridCountSqlOptions) -> String {
     format!("SELECT{hint_part} COUNT(*) AS cnt FROM {table}{where_clause}")
 }
 
-pub fn build_data_grid_conditional_update_sql(options: DataGridConditionalUpdateSqlOptions) -> Option<String> {
+pub fn build_data_grid_conditional_update_sql(mut options: DataGridConditionalUpdateSqlOptions) -> Option<String> {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     if options.database_type != Some(DatabaseType::Mysql) {
         return None;
     }
@@ -2961,7 +2966,7 @@ fn format_grid_assignment_sql_literal_with_spatial(
         // Invalid input must fail in SQL rather than storing the display text as bytes.
         return "TO_BLOB(HEXTORAW('invalid BLOB hex'))".to_string();
     }
-    if matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle)) {
+    if is_oracle_family(database_type) {
         if let Some(constructor) = column_info.and_then(|column| oracle_character_lob_constructor(&column.data_type)) {
             if let Some(text) = value.as_str() {
                 if database_type == Some(DatabaseType::OceanbaseOracle) && text.is_empty() && constructor == "TO_CLOB" {
@@ -3471,7 +3476,7 @@ enum OracleTemporalKind {
 }
 
 fn is_oracle_family(database_type: Option<DatabaseType>) -> bool {
-    matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle))
+    matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle))
 }
 
 /// Inceptor-family engines (Transwarp, Argo) share Hive-compatible SQL quirks
@@ -4608,6 +4613,29 @@ fn oracle_blob_hex(value: &Value) -> Option<&str> {
     (hex.len() % 2 == 0 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hex)
 }
 
+/// A value read from any database, for a new row of an Oracle-family table: bytes, and text that is
+/// longer than one literal may be. `None` leaves the value to the ordinary literal.
+pub fn format_oracle_transfer_literal(text: &str, source_type: Option<&str>) -> Option<String> {
+    let kind = source_type?.trim().split(['(', ' ']).next()?.to_ascii_lowercase();
+    let bytes = matches!(
+        kind.as_str(),
+        "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "bytea" | "image"
+    );
+    if bytes || kind == "raw" {
+        let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("\\x"))?;
+        if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(match (bytes, hex.is_empty()) {
+            (true, true) => "EMPTY_BLOB()".to_string(),
+            (true, false) => format!("TO_BLOB(HEXTORAW('{hex}'))"),
+            (false, _) => format!("HEXTORAW('{hex}')"),
+        });
+    }
+    let long = text.chars().map(oracle_sql_literal_char_len).sum::<usize>() > ORACLE_SQL_LITERAL_MAX_BYTES;
+    long.then(|| format_oracle_lob_assignment_literal(text, "TO_NCLOB"))
+}
+
 /// Reuse grid LOB constructors without applying save-time transaction or row guards.
 pub fn format_oracle_lob_export_literal(
     value: &Value,
@@ -4618,17 +4646,18 @@ pub fn format_oracle_lob_export_literal(
         return Ok(None);
     }
     let Some(data_type) = data_type else { return Ok(None) };
-    let blob = database_type == Some(DatabaseType::OceanbaseOracle) && data_type.trim().eq_ignore_ascii_case("BLOB");
+    let blob = matches!(database_type, Some(DatabaseType::OceanbaseOracle | DatabaseType::Tibero))
+        && data_type.trim().eq_ignore_ascii_case("BLOB");
     if !blob && oracle_character_lob_constructor(data_type).is_none() {
-        return Ok(None);
+        // A VARCHAR2 of Tibero may be longer than one literal, and a RAW is read as bytes.
+        let text = value.as_str().filter(|_| database_type == Some(DatabaseType::Tibero));
+        return Ok(text.and_then(|text| format_oracle_transfer_literal(text, Some(data_type))));
     }
     if !blob && value.as_str() == Some("") {
         return Ok(Some("EMPTY_CLOB()".to_string()));
     }
     if blob && !value.is_null() && oracle_blob_hex(value).is_none() {
-        return Err(
-            "OceanBase BLOB export requires NULL or 0x followed by complete hexadecimal byte pairs.".to_string()
-        );
+        return Err("BLOB export requires NULL or 0x followed by complete hexadecimal byte pairs.".to_string());
     }
     let column = DataGridColumnInfo {
         name: String::new(),
@@ -16524,5 +16553,24 @@ mod tests {
             copy_updates,
             vec!["ALTER TABLE `metrics` UPDATE `label` = 'after' WHERE `code` = toFloat32(0.000001);"]
         );
+    }
+
+    #[test]
+    fn transfer_literals_for_oracle_keep_bytes_and_long_text() {
+        let literal = |text: &str, kind: &str| format_oracle_transfer_literal(text, Some(kind));
+        assert_eq!(literal("0x00ff", "bytea").as_deref(), Some("TO_BLOB(HEXTORAW('00ff'))"));
+        assert_eq!(literal("0x", "LONGBLOB").as_deref(), Some("EMPTY_BLOB()"));
+        assert_eq!(literal("0x00ff", "RAW(16)").as_deref(), Some("HEXTORAW('00ff')"));
+        // Text that only looks like bytes stays text, and so does half a byte.
+        assert_eq!(literal("0x00ff", "varchar(9)"), None);
+        assert_eq!(literal("0x0", "blob"), None);
+        assert!(literal(&"é".repeat(5000), "text").is_some_and(|sql| sql.starts_with("TO_NCLOB('")));
+    }
+
+    #[test]
+    fn exported_text_of_tibero_keeps_a_backslash() {
+        let column = column("NOTE", "NCLOB", true, None);
+        let sql = format_grid_assignment_sql_literal(&json!("a\\b"), Some(DatabaseType::Tibero), Some(&column), None);
+        assert!(sql.contains("a\\b") && !sql.contains("a\\\\b"), "{sql}");
     }
 }

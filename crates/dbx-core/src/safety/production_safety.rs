@@ -867,6 +867,7 @@ fn schema_first_qualifier_type(db_type: &DatabaseType) -> bool {
             | DatabaseType::Gbase8c
             | DatabaseType::Yashandb
             | DatabaseType::Oracle
+            | DatabaseType::Tibero
             | DatabaseType::OceanbaseOracle
             | DatabaseType::Dameng
             | DatabaseType::Firebird
@@ -963,7 +964,8 @@ impl SqlScanLexerRules {
                 | DatabaseType::Gbase8c
                 | DatabaseType::Kwdb
         );
-        let oracle_family = matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle);
+        let oracle_family =
+            matches!(db_type, DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle);
         Self {
             hash_line_comments: mysql_family,
             // Only claim the escape where the engine has it: MySQL, and

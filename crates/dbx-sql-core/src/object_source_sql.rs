@@ -1245,7 +1245,7 @@ pub fn build_view_ddl_sql(input: BuildViewDdlInput) -> String {
     }
     let terminated_source = if matches!(
         input.database_type,
-        Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
+        Some(DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
     ) {
         ensure_oracle_ddl_terminated(source)
     } else {
@@ -1699,7 +1699,10 @@ fn executable_oracle_view_ddl(schema: Option<&str>, name: &str, source: &str) ->
 }
 
 fn is_oracle_plsql_script_target(database_type: DatabaseType) -> bool {
-    matches!(database_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng)
+    matches!(
+        database_type,
+        DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle | DatabaseType::Dameng
+    )
 }
 
 static STORED_PLSQL_UNIT_START: std::sync::LazyLock<Regex> =

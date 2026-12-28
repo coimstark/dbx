@@ -113,6 +113,8 @@ pub async fn run_transfer<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
+    let source_db_type = source_db_type.generated_sql_dialect();
+    let target_db_type = target_db_type.generated_sql_dialect();
     let transfer_id = request.transfer_id.clone();
     let total_tables = request.tables.len();
     let app = ProgressEmitter::new(progress_callback);

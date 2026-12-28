@@ -5233,7 +5233,7 @@ fn drop_index_sql(table_name: &str, index_name: &str, db_type: DatabaseType, sch
         return sqlserver_single_statement_batch(&batch);
     }
     let index = qualified_name(index_name, db_type, schema);
-    if matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle) {
+    if matches!(db_type, DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle) {
         // Oracle versions before 23c do not support `DROP INDEX IF EXISTS`.
         // Schema comparison already identified this index as present, so the
         // direct form is both valid and sufficient for the generated script.
@@ -7424,7 +7424,7 @@ fn generate_schema_sync_sql_inner_with_oracle_ddl(
                 // Prefer native source DDL when the target profile wants it
                 // (MySQL-family), or as fallback without a structured snapshot.
                 if let Some(ddl) = &diff.ddl {
-                    let ddl = if db_type == DatabaseType::Oracle {
+                    let ddl = if matches!(db_type, DatabaseType::Oracle | DatabaseType::Tibero) {
                         rewrite_oracle_native_table_ddl(ddl, schema, &table)
                     } else {
                         rewrite_ddl_header_qualifier(
@@ -7916,7 +7916,7 @@ fn generate_schema_sync_sql_inner_with_oracle_ddl(
                     "-- Trigger {}: {} on {}; review trigger definition manually.",
                     trigger.diff_type, trigger.name, diff.name
                 ));
-                if matches!(db_type, DatabaseType::Oracle | DatabaseType::OceanbaseOracle) {
+                if matches!(db_type, DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle) {
                     missing_objects.push(MissingRollbackObject {
                         kind: "trigger".into(),
                         name: trigger.name.clone(),
@@ -19035,5 +19035,12 @@ mod dependency_scan_tests {
                 order.len()
             );
         }
+    }
+
+    #[test]
+    fn tibero_drops_an_index_of_the_named_schema() {
+        let drop = |kind| drop_index_sql("orders", "ORDERS_IX", kind, Some("SALES"));
+        assert_eq!(drop(DatabaseType::Tibero), drop(DatabaseType::Oracle));
+        assert!(drop(DatabaseType::Tibero).contains("SALES"), "{}", drop(DatabaseType::Tibero));
     }
 }

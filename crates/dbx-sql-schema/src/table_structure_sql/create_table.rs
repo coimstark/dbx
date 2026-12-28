@@ -77,6 +77,7 @@ fn build_create_table_sql_impl(
     server_version: Option<&str>,
     dialect_options: CreateTableDialectOptions,
 ) -> TableStructureSqlPlan {
+    options.database_type = options.database_type.map(DatabaseType::generated_sql_dialect);
     let native_mysql = options.database_type == Some(DatabaseType::Mysql)
         && !options.is_gaussdb_m_mode
         && options

@@ -357,7 +357,7 @@ pub(super) fn capabilities_for(
             index_type: true,
             ..base
         },
-        Some(DatabaseType::Oracle) => TableStructureCapabilities {
+        Some(DatabaseType::Oracle | DatabaseType::Tibero) => TableStructureCapabilities {
             dialect: StructureDialect::Oracle,
             add_column: true,
             drop_column: true,

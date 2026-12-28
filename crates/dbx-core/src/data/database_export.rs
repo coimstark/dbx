@@ -489,7 +489,11 @@ fn exports_standalone_sequence_objects(request: &DatabaseExportRequest, db_type:
     }
     if !matches!(
         db_type,
-        DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Kingbase | DatabaseType::Vastbase
+        DatabaseType::Oracle
+            | DatabaseType::Tibero
+            | DatabaseType::OceanbaseOracle
+            | DatabaseType::Kingbase
+            | DatabaseType::Vastbase
     ) {
         return false;
     }
@@ -500,7 +504,9 @@ fn exports_standalone_sequence_objects(request: &DatabaseExportRequest, db_type:
 }
 
 fn exports_oracle_sequence_objects(request: &DatabaseExportRequest, db_type: DatabaseType) -> bool {
-    matches!(db_type, DatabaseType::Oracle) && request.include_structure && exports_whole_schema(request)
+    matches!(db_type, DatabaseType::Oracle | DatabaseType::Tibero)
+        && request.include_structure
+        && exports_whole_schema(request)
 }
 
 /// Oracle backs every identity column with a system-named `ISEQ$$_<object id>` sequence.
@@ -1448,7 +1454,7 @@ fn format_oracle_export_temporal_literal(
     database_type: Option<DatabaseType>,
     column_type: Option<&str>,
 ) -> Option<String> {
-    if !matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle)) {
+    if !matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle)) {
         return None;
     }
     let column_type = column_type?;
@@ -1528,7 +1534,12 @@ fn export_temporal_column_kind(database_type: Option<DatabaseType>, column_type:
     let lower = column_type.trim().trim_matches('"').to_ascii_lowercase();
     let base = lower.split(['(', ' ', '\t', '\n']).next().unwrap_or("");
     match base {
-        "date" if matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle)) => {
+        "date"
+            if matches!(
+                database_type,
+                Some(DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle)
+            ) =>
+        {
             Some(ExportTemporalKind::DateTime)
         }
         "date" => Some(ExportTemporalKind::Date),

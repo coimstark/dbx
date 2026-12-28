@@ -5915,11 +5915,11 @@ fn infer_column_type(rows: &[Vec<serde_json::Value>], source_index: usize) -> Im
 fn text_data_type(db_type: &DatabaseType) -> &'static str {
     match db_type {
         DatabaseType::SqlServer => "NVARCHAR(MAX)",
-        DatabaseType::SapHana => "NCLOB",
+        // A CLOB of Tibero replaces characters outside the basic plane without an error.
+        DatabaseType::SapHana | DatabaseType::Tibero => "NCLOB",
         DatabaseType::Oracle
         | DatabaseType::OceanbaseOracle
         | DatabaseType::Dameng
-        | DatabaseType::Tibero
         | DatabaseType::Db2
         | DatabaseType::Oscar => "CLOB",
         DatabaseType::ClickHouse => "String",
@@ -8448,6 +8448,8 @@ pub async fn import_table_file_core<F>(
 where
     F: FnMut(TableImportProgress),
 {
+    let new_table_db_type = db_type;
+    let db_type = &db_type.generated_sql_dialect();
     crate::query::mysql_data_charset_policy::reject_operation(
         state,
         &request.connection_id,
@@ -8628,7 +8630,7 @@ where
             &request.mappings,
             &request.table,
             &request.schema,
-            db_type,
+            new_table_db_type,
             identifier_quote,
         ) {
             Ok(plan) => plan,
