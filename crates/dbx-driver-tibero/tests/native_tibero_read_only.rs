@@ -14,7 +14,7 @@ use dbx_driver_tibero::{
     list_databases, list_objects, list_schemas, list_tables, list_triggers, stream_first_result_set, test_connection,
     TiberoClient, TiberoStreamItem,
 };
-use dbx_types::models::connection::{ConnectionConfig, TiberoConnectionSettings};
+use dbx_types::models::connection::ConnectionConfig;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,22 +76,12 @@ impl Report {
     }
 }
 
-/// The built-in client, the vendor's in `TIBERO_NATIVE_LIB_DIR`, or the driver on `DBX_TIBERO_DRIVER_HOST`.
-fn client_settings() -> TiberoConnectionSettings {
-    TiberoConnectionSettings {
-        dsn_alias: None,
-        dsn_file: None,
-        native_lib_dir: std::env::var("TIBERO_NATIVE_LIB_DIR").ok(),
-        driver_host: std::env::var("DBX_TIBERO_DRIVER_HOST").ok(),
-    }
-}
-
 fn load_config() -> Result<ConnectionConfig, &'static str> {
     let path = std::env::var_os("DBX_TIBERO_ENV_FILE").ok_or("DBX_TIBERO_ENV_FILE is not set")?;
     let values = parse_dotenv(&std::fs::read_to_string(path).map_err(|_| "the connection file cannot be read")?);
     let get = |key: &str| values.get(key).filter(|v| !v.is_empty()).cloned();
     let port: u16 = get("TIBERO_PORT").and_then(|p| p.parse().ok()).ok_or("TIBERO_PORT is missing or invalid")?;
-    let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+    let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
         "id": "tibero-read-only",
         "name": "tibero-read-only",
         "db_type": "tibero",
@@ -103,7 +93,6 @@ fn load_config() -> Result<ConnectionConfig, &'static str> {
         "read_only": true
     }))
     .map_err(|_| "the connection settings are not valid")?;
-    config.set_tibero_settings(&client_settings());
     Ok(config)
 }
 
@@ -244,35 +233,6 @@ async fn check_transaction(report: &mut Report, client: &TiberoClient) {
     report.record("roll back", tx.rollback().await);
 }
 
-/// Ends the driver processes like a crash does. The other connections of the test have one too.
-async fn check_lost_driver(report: &mut Report, client: &TiberoClient) {
-    let one = "SELECT 1 FROM DUAL";
-    let Some(mut tx) = report.record("open a transaction before the driver ends", begin_transaction(client).await)
-    else {
-        return;
-    };
-    let mut ended = 0;
-    for process in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let name = std::fs::read_to_string(process.path().join("comm")).unwrap_or_default();
-        // The kernel keeps the first 15 characters of a name.
-        if name.trim() == &"dbx-tibero-driver"[..15] {
-            let status = std::process::Command::new("kill").arg("-9").arg(process.file_name()).status();
-            ended += usize::from(status.is_ok_and(|status| status.success()));
-        }
-    }
-    if ended == 0 {
-        // The driver runs on another computer: what ends here is the ssh that this process started.
-        let parent = std::process::id().to_string();
-        let status = std::process::Command::new("pkill").args(["-9", "-P", &parent, "-x", "ssh"]).status();
-        ended += usize::from(status.is_ok_and(|status| status.success()));
-    }
-    report.check("end the driver process", ended > 0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let commit = tx.commit().await;
-    report.check("a commit without the driver has an unknown outcome", commit.is_err_and(|m| m.contains("unknown")));
-    report.record("a new driver process takes over", execute_query(client, one).await);
-}
-
 /// A schema is a user of the one database that the connection names. No name is printed.
 async fn check_schemas(report: &mut Report, config: &ConnectionConfig, client: &TiberoClient) {
     let databases = list_databases(client).await.unwrap_or_default();
@@ -286,9 +246,6 @@ async fn check_schemas(report: &mut Report, config: &ConnectionConfig, client: &
         let config = ConnectionConfig { database: Some(schema.to_string()), ..config.clone() };
         let refused = connect(&config, &config.host, config.port).await.err();
         report.check("a schema is no DB_NAME to the server", refused.is_some_and(|m| m.contains("DB_NAME")));
-    }
-    if client.is_external() {
-        return;
     }
     let current = dbx_driver_tibero::sql_catalog::current_schema_sql();
     for schema in &others {
@@ -421,9 +378,6 @@ async fn check_recovery(report: &mut Report, config: &ConnectionConfig) {
     }
     let Ok(proxy) = Proxy::start(port, server).await else { return report.check("restart the proxy", false) };
     report.record("query once the server is back", execute_query(&client, one).await);
-    if client.is_external() {
-        check_lost_driver(report, &client).await;
-    }
     report.record("close the recovered pool", close(&client).await);
     drop(proxy);
 }
@@ -603,19 +557,17 @@ fn driver_messages_are_reduced_to_a_code() {
     assert_eq!(vendor_code("login as scott at 10.1.2.3 refused"), "no vendor code");
 }
 
-/// Needs no server: a listener shows that the client goes to the address of the connection, also with
-/// the vendor client, which reads it from the DSN file of this process.
+/// Needs no server: a listener shows that the client goes to the address of the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_reaches_every_server_in_the_process_dsn_file() {
+async fn client_goes_to_the_address_of_the_connection() {
     for _ in 0..5 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
             "id": "offline", "name": "offline", "db_type": "tibero", "host": "127.0.0.1", "port": port,
             "username": "nobody", "password": "nothing", "database": "offline"
         }))
         .unwrap();
-        config.set_tibero_settings(&client_settings());
         let attempt = tokio::spawn(async move { connect(&config, "127.0.0.1", port).await.map(drop) });
         let reached = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
         assert!(matches!(reached, Ok(Ok(_))), "the client did not connect to the listener");
@@ -623,4 +575,16 @@ async fn client_reaches_every_server_in_the_process_dsn_file() {
         drop(listener);
         assert!(attempt.await.unwrap().is_err());
     }
+}
+
+/// Its address was meant for another computer, so it must not be used from this one without a word.
+#[tokio::test]
+async fn a_connection_of_the_former_external_driver_is_refused() {
+    let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "old", "name": "old", "db_type": "tibero", "host": "127.0.0.1", "port": 1,
+        "username": "nobody", "password": "nothing", "external_config": { "tibero": { "driverHost": "elsewhere" } }
+    }))
+    .unwrap();
+    let error = connect(&config, "127.0.0.1", 1).await.err().unwrap();
+    assert!(error.contains("external Tibero driver"), "{error}");
 }

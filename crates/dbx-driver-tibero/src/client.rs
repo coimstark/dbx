@@ -2,17 +2,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tibero::{Pool, Tls};
 use tokio_util::sync::CancellationToken;
 
-use crate::dsn::{inherited_dsn_file, resolve_tibero_dsn, DEFAULT_TIBERO_PORT};
+use crate::dsn::{resolve_tibero_dsn, DEFAULT_TIBERO_PORT};
 use crate::execution::{resolve_query_timeout, MAX_ROWS, QUERY_CANCELED};
-use crate::external::{self, ExternalDriver};
 use crate::models::connection::ConnectionConfig;
 use crate::native::{self, map_tibero_error};
 use crate::sql_catalog::{
-    explain_plan_sql, fetch_explain_plan_sql, format_plan_rows, get_columns_sql, list_constraints_sql,
+    declared_type, explain_plan_sql, fetch_explain_plan_sql, format_plan_rows, get_columns_sql, list_constraints_sql,
     list_foreign_keys_sql, list_indexes_sql, list_objects_sql, list_schemas_sql, list_tables_sql, list_triggers_sql,
     object_source_sql, set_current_schema_sql,
 };
@@ -21,25 +19,20 @@ use crate::types::{
     TriggerInfo,
 };
 use crate::{TiberoParam, TiberoStreamItem};
+use dbx_sql_core::object_source_sql::ensure_oracle_ddl_terminated;
 use dbx_sql_core::query_execution_sql::check_read_only;
+use dbx_sql_core::sql::starts_with_oracle_plsql_block;
 use dbx_types::models::connection::DatabaseType;
 
-/// Everything that is needed to connect, in this process or in an external driver.
-#[derive(Clone, Serialize, Deserialize)]
+/// Everything that is needed to connect.
 pub(crate) struct Target {
     pub definition: String,
     pub dsn_alias: String,
     pub username: String,
     pub password: String,
-    #[serde(default)]
-    pub native_lib_dir: Option<String>,
-    /// Not sent to an external driver: an older one would ignore it and not encrypt.
-    #[serde(skip)]
     pub tls: Option<Tls>,
     pub connect_timeout_secs: u64,
-    #[serde(default)]
     pub query_timeout_secs: Option<u64>,
-    #[serde(default)]
     pub read_only: bool,
 }
 
@@ -50,22 +43,14 @@ pub(crate) struct Statement<'a> {
     pub timeout: Option<Duration>,
 }
 
-/// Where the Tibero client runs.
-enum Backend {
-    /// In this process.
-    Native(Pool),
-    /// In a driver process, usually on another computer.
-    External(Arc<ExternalDriver>),
-}
-
 struct TiberoClientInner {
-    backend: Backend,
+    pool: Pool,
     query_timeout: Option<Duration>,
     /// Whether a connection of the pool may be left in another schema than the default one.
     schema_changed: AtomicBool,
 }
 
-/// Asynchronous Tibero client. Every function below behaves the same with both backends.
+/// Asynchronous Tibero client.
 #[derive(Clone)]
 pub struct TiberoClient {
     inner: Arc<TiberoClientInner>,
@@ -87,8 +72,13 @@ fn refuse_write_when_read_only(client: &TiberoClient, sql: &str) -> Result<(), S
 }
 
 pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result<TiberoClient, String> {
-    // The SDK points `TB_DSN_FILE` at its own file once it connects.
-    inherited_dsn_file();
+    if config.external_config.as_ref().is_some_and(|external| external.pointer("/tibero/driverHost").is_some()) {
+        return Err(
+            "This connection ran on another computer through the external Tibero driver, which does not exist \
+                    any more. Edit it: the host is now reached from this computer, or through an SSH tunnel."
+                .to_string(),
+        );
+    }
     let settings = config.tibero_settings();
     let username = config.username.trim();
     if username.is_empty() {
@@ -122,29 +112,14 @@ pub async fn connect(config: &ConnectionConfig, host: &str, port: u16) -> Result
         dsn_alias: resolved_dsn.dsn_alias,
         username: username.to_string(),
         password: password.to_string(),
-        native_lib_dir: settings.native_lib_dir,
         tls: tls(config)?,
         connect_timeout_secs: config.effective_connect_timeout_secs().clamp(1, 30),
         query_timeout_secs: resolve_query_timeout(Some(config.effective_query_timeout_secs()))
             .map(|timeout| timeout.as_secs()),
         read_only: config.read_only,
     };
-    let mut client = match external::launch(settings.driver_host.as_deref())? {
-        Some(launch) => {
-            if host != config.host.trim() {
-                return Err("The external Tibero driver connects from its own computer, so this connection cannot \
-                            also use an SSH tunnel or a proxy. Remove one of the two."
-                    .to_string());
-            }
-            if target.tls.is_some() {
-                return Err("The external Tibero driver does not use the TLS settings of this connection. Turn them \
-                            off, or remove the driver host to connect from this computer."
-                    .to_string());
-            }
-            TiberoClient::new(Backend::External(ExternalDriver::connect(launch, &target).await?), &target)
-        }
-        None => open_native(target).await?,
-    };
+    let pool = native::open(&target).await?;
+    let mut client = TiberoClient::new(pool, &target);
     client.database = if database.trim().is_empty() { client.dsn_alias.clone() } else { database.to_string() };
     Ok(client)
 }
@@ -169,16 +144,11 @@ fn tls(config: &ConnectionConfig) -> Result<Option<Tls>, String> {
     }))
 }
 
-pub(crate) async fn open_native(target: Target) -> Result<TiberoClient, String> {
-    let pool = native::open(target.clone()).await?;
-    Ok(TiberoClient::new(Backend::Native(pool), &target))
-}
-
 impl TiberoClient {
-    fn new(backend: Backend, target: &Target) -> Self {
+    fn new(pool: Pool, target: &Target) -> Self {
         let query_timeout = target.query_timeout_secs.map(Duration::from_secs);
         Self {
-            inner: Arc::new(TiberoClientInner { backend, query_timeout, schema_changed: AtomicBool::new(false) }),
+            inner: Arc::new(TiberoClientInner { pool, query_timeout, schema_changed: AtomicBool::new(false) }),
             default_schema: target.username.to_ascii_uppercase(),
             schema: None,
             database: String::new(),
@@ -188,8 +158,6 @@ impl TiberoClient {
     }
 
     /// The same client, whose statements find names without a schema in this one.
-    ///
-    /// An external driver does not change its schema: its protocol has no way to ask for it.
     pub fn in_schema(&self, schema: Option<&str>) -> Self {
         let schema = schema.map(str::trim).filter(|schema| !schema.is_empty());
         let schema = schema.filter(|schema| !schema.eq_ignore_ascii_case(&self.default_schema));
@@ -208,43 +176,21 @@ impl TiberoClient {
     }
 
     /// A connection of the pool that is in the schema of this client.
-    async fn connection(&self, pool: &Pool) -> Result<tibero::Connection, String> {
-        let mut connection = pool.acquire().await.map_err(map_tibero_error)?;
+    async fn connection(&self) -> Result<tibero::Connection, String> {
+        let mut connection = self.inner.pool.acquire().await.map_err(map_tibero_error)?;
         if let Some(sql) = self.schema_sql() {
             tibero::query(sql).execute(&mut connection).await.map_err(map_tibero_error)?;
         }
         Ok(connection)
     }
-
-    /// Whether statements run in a driver process instead of this one.
-    pub fn is_external(&self) -> bool {
-        matches!(self.inner.backend, Backend::External(_))
-    }
-
-    /// The pool in this process, which the driver process reads its cursors from.
-    pub(crate) fn pool(&self) -> Option<&Pool> {
-        match &self.inner.backend {
-            Backend::Native(pool) => Some(pool),
-            Backend::External(_) => None,
-        }
-    }
 }
 
 pub async fn test_connection(client: &TiberoClient) -> Result<(), String> {
-    match &client.inner.backend {
-        Backend::Native(pool) => pool.health().await.map_err(map_tibero_error),
-        Backend::External(driver) => driver.validate().await,
-    }
+    client.inner.pool.health().await.map_err(map_tibero_error)
 }
 
 pub async fn close(client: &TiberoClient) -> Result<(), String> {
-    match &client.inner.backend {
-        Backend::Native(pool) => pool.close(Duration::from_secs(5)).await.map_err(map_tibero_error),
-        Backend::External(driver) => {
-            driver.shut_down().await;
-            Ok(())
-        }
-    }
+    client.inner.pool.close(Duration::from_secs(5)).await.map_err(map_tibero_error)
 }
 
 pub async fn execute_query(client: &TiberoClient, sql: &str) -> Result<QueryResult, String> {
@@ -265,18 +211,13 @@ pub async fn execute_query_with_options(
     refuse_write_when_read_only(client, sql)?;
     let timeout = timeout.or(client.inner.query_timeout);
     let statement = Statement { sql, params, max_rows: max_rows.unwrap_or(MAX_ROWS), timeout };
-    match &client.inner.backend {
-        Backend::Native(pool) => {
-            let cancel = cancel.unwrap_or_default();
-            let mut connection = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
-                connection = client.connection(pool) => connection?,
-            };
-            native::run(&mut connection, &statement, Some(&cancel)).await
-        }
-        Backend::External(driver) => driver.run(&statement, cancel).await,
-    }
+    let cancel = cancel.unwrap_or_default();
+    let mut connection = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
+        connection = client.connection() => connection?,
+    };
+    native::run(&mut connection, &statement, Some(&cancel)).await
 }
 
 /// Exports use this: without a limit every row arrives, whatever the size of the result.
@@ -297,22 +238,17 @@ where
         left -= usize::from(matches!(item, TiberoStreamItem::Row(_)));
         on_item(item).map(|()| left > 0)
     };
-    match &client.inner.backend {
-        Backend::Native(pool) => {
-            let mut connection = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
-                connection = client.connection(pool) => connection?,
-            };
-            let stream = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
-                stream = native::start(&mut connection, sql, client.inner.query_timeout) => stream?,
-            };
-            native::read_stream(stream, &cancel, on_item).await
-        }
-        Backend::External(driver) => driver.stream(sql, client.inner.query_timeout, cancel, on_item).await,
-    }
+    let mut connection = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
+        connection = client.connection() => connection?,
+    };
+    let stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(QUERY_CANCELED.to_string()),
+        stream = native::start(&mut connection, sql, client.inner.query_timeout) => stream?,
+    };
+    native::read_stream(stream, &cancel, on_item).await
 }
 
 /// A transaction the user controls. It owns one physical connection, so statements from
@@ -321,62 +257,38 @@ where
 /// Dropping it rolls back and withholds the connection until that finished.
 pub struct TiberoTransaction {
     client: TiberoClient,
-    tx: Option<OpenTransaction>,
-}
-
-enum OpenTransaction {
-    Native(tibero::Transaction),
-    External(external::Session),
+    tx: Option<tibero::Transaction>,
 }
 
 const TRANSACTION_ENDED: &str = "The Tibero transaction has already ended";
 
 pub async fn begin_transaction(client: &TiberoClient) -> Result<TiberoTransaction, String> {
-    let tx = match &client.inner.backend {
-        Backend::Native(pool) => {
-            let mut tx = pool.begin().await.map_err(map_tibero_error)?;
-            if let Some(sql) = client.schema_sql() {
-                tibero::query(sql).execute(&mut tx).await.map_err(map_tibero_error)?;
-            }
-            OpenTransaction::Native(tx)
-        }
-        Backend::External(driver) => OpenTransaction::External(driver.begin().await?),
-    };
+    let mut tx = client.inner.pool.begin().await.map_err(map_tibero_error)?;
+    if let Some(sql) = client.schema_sql() {
+        tibero::query(sql).execute(&mut tx).await.map_err(map_tibero_error)?;
+    }
     Ok(TiberoTransaction { client: client.clone(), tx: Some(tx) })
 }
 
 impl TiberoTransaction {
     pub async fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
         refuse_write_when_read_only(&self.client, sql)?;
-        self.run(sql, max_rows, self.client.inner.query_timeout, None).await
+        self.run(sql, max_rows, self.client.inner.query_timeout).await
     }
 
-    pub(crate) async fn run(
-        &mut self,
-        sql: &str,
-        max_rows: usize,
-        timeout: Option<Duration>,
-        cancel: Option<CancellationToken>,
-    ) -> Result<QueryResult, String> {
+    async fn run(&mut self, sql: &str, max_rows: usize, timeout: Option<Duration>) -> Result<QueryResult, String> {
         let statement = Statement { sql, params: &[], max_rows, timeout };
-        match self.tx.as_mut().ok_or(TRANSACTION_ENDED)? {
-            OpenTransaction::Native(tx) => native::run(tx, &statement, cancel.as_ref()).await,
-            OpenTransaction::External(session) => session.run(&statement, cancel).await,
-        }
+        native::run(self.tx.as_mut().ok_or(TRANSACTION_ENDED)?, &statement, None).await
     }
 
     /// An error here can mean that the outcome is unknown; the message then says so.
     pub async fn commit(&mut self) -> Result<(), String> {
-        match self.tx.take().ok_or(TRANSACTION_ENDED)? {
-            OpenTransaction::Native(tx) => tx.commit().await.map_err(map_tibero_error),
-            OpenTransaction::External(session) => session.commit().await,
-        }
+        self.tx.take().ok_or(TRANSACTION_ENDED)?.commit().await.map_err(map_tibero_error)
     }
 
     pub async fn rollback(&mut self) -> Result<(), String> {
         match self.tx.take() {
-            Some(OpenTransaction::Native(tx)) => tx.rollback().await.map_err(map_tibero_error),
-            Some(OpenTransaction::External(session)) => session.rollback().await,
+            Some(tx) => tx.rollback().await.map_err(map_tibero_error),
             None => Ok(()),
         }
     }
@@ -466,23 +378,33 @@ pub async fn get_columns(client: &TiberoClient, schema: &str, table: &str) -> Re
             let data_type = cell_str(&row, 1).unwrap_or_else(|| "UNKNOWN".to_string());
             let is_nullable = cell_str(&row, 2).is_none_or(|s| s.eq_ignore_ascii_case("Y"));
             let column_default = cell_str(&row, 3).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            // The catalog shows an identity column as a default from the server's own sequence.
+            let is_identity = column_default.as_deref().is_some_and(is_identity_default);
             let is_primary_key = cell_i32(&row, 4).unwrap_or(0) == 1;
             let is_unique = cell_i32(&row, 5).unwrap_or(0) == 1;
             let numeric_precision = cell_i32(&row, 6);
             let numeric_scale = cell_i32(&row, 7);
             let character_maximum_length = cell_i32(&row, 8);
             let comment = cell_str(&row, 9);
+            let data_type = declared_type(
+                &data_type,
+                numeric_precision,
+                numeric_scale,
+                character_maximum_length,
+                cell_str(&row, 10).as_deref(),
+                cell_i32(&row, 11),
+            );
             Some(ColumnInfo {
                 name,
                 data_type,
                 resolved_schema: Some(target_schema.to_ascii_uppercase()),
-                resolved_table: Some(table.to_ascii_uppercase()),
+                resolved_table: cell_str(&row, 12),
                 resolved_object_type: Some("TABLE".to_string()),
                 is_nullable,
-                column_default,
+                column_default: column_default.filter(|_| !is_identity),
                 is_primary_key,
                 is_unique,
-                extra: None,
+                extra: is_identity.then(|| "identity".to_string()),
                 comment,
                 numeric_precision,
                 numeric_scale,
@@ -491,6 +413,11 @@ pub async fn get_columns(client: &TiberoClient, schema: &str, table: &str) -> Re
             })
         })
         .collect())
+}
+
+fn is_identity_default(default: &str) -> bool {
+    let default = default.to_ascii_uppercase();
+    default.contains("\"ISEQ$$_") && default.ends_with(".NEXTVAL")
 }
 
 pub async fn list_indexes(client: &TiberoClient, schema: &str, table: &str) -> Result<Vec<IndexInfo>, String> {
@@ -655,6 +582,35 @@ pub async fn get_object_source(
     Ok(parts.join(""))
 }
 
+/// The definition of a table and of its indexes. An index that belongs to a constraint
+/// is part of the table's own definition.
+pub async fn get_table_ddl(client: &TiberoClient, schema: &str, table: &str) -> Result<String, String> {
+    let mut statements = vec![get_object_source(client, schema, table, "TABLE").await?];
+    for index in list_indexes(client, schema, table).await? {
+        if index.is_primary || index.constraint_backed {
+            continue;
+        }
+        let owner = index.owner.as_deref().unwrap_or(schema);
+        statements.push(get_object_source(client, owner, &index.name, "INDEX").await?);
+    }
+    Ok(join_statements(&statements))
+}
+
+fn join_statements(statements: &[String]) -> String {
+    let terminated: Vec<String> = statements.iter().map(|sql| ensure_oracle_ddl_terminated(sql.trim())).collect();
+    terminated.join("\n\n")
+}
+
+/// The `;` after a statement separates it from the next one. After a block it belongs to the block.
+fn without_separator(statement: &str) -> &str {
+    let statement = statement.trim();
+    if starts_with_oracle_plsql_block(statement) {
+        statement
+    } else {
+        statement.trim_end_matches(';')
+    }
+}
+
 /// Runs every statement in one transaction on one physical connection and commits
 /// only when all of them succeeded. Returns the total number of affected rows.
 pub async fn execute_transaction(
@@ -669,7 +625,7 @@ pub async fn execute_transaction(
     let mut tx = begin_transaction(client).await?;
     let mut affected = 0u64;
     for (index, statement) in statements.iter().enumerate() {
-        match tx.run(statement.trim().trim_end_matches(';'), 1, timeout, None).await {
+        match tx.run(without_separator(statement), 1, timeout).await {
             Ok(result) => affected += result.affected_rows,
             Err(error) => {
                 let failure = format!("Statement {} failed: {error}", index + 1);
@@ -691,8 +647,8 @@ pub async fn explain_query(client: &TiberoClient, sql: &str, timeout: Option<Dur
     let statement_id = &statement_id[..28];
     let timeout = timeout.or(client.inner.query_timeout);
     let mut tx = begin_transaction(client).await?;
-    tx.run(&explain_plan_sql(statement_id, sql.trim().trim_end_matches(';')), 1, timeout, None).await?;
-    let plan = tx.run(&fetch_explain_plan_sql(statement_id), 10_000, timeout, None).await?;
+    tx.run(&explain_plan_sql(statement_id, sql.trim().trim_end_matches(';')), 1, timeout).await?;
+    let plan = tx.run(&fetch_explain_plan_sql(statement_id), 10_000, timeout).await?;
     tx.rollback().await?;
     Ok(format_plan_rows(&plan.rows))
 }
@@ -700,6 +656,46 @@ pub async fn explain_query(client: &TiberoClient, sql: &str, timeout: Option<Dur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sequence_of_an_identity_column_is_no_default() {
+        assert!(is_identity_default("\"APP\".\"ISEQ$$_266521\".NEXTVAL"));
+        assert!(!is_identity_default("\"APP\".\"ORDER_NUMBERS\".NEXTVAL"));
+        assert!(!is_identity_default("'ISEQ$$_1'"));
+    }
+
+    #[test]
+    fn the_definition_of_a_table_ends_every_statement() {
+        let ddl =
+            ["CREATE TABLE \"T\" (\"A\" NUMBER)\n".to_string(), " CREATE INDEX \"I\" ON \"T\" (\"A\");".to_string()];
+        assert_eq!(join_statements(&ddl), "CREATE TABLE \"T\" (\"A\" NUMBER);\n\nCREATE INDEX \"I\" ON \"T\" (\"A\");");
+    }
+
+    #[test]
+    fn a_block_keeps_the_semicolon_that_ends_it() {
+        assert_eq!(without_separator(" DELETE FROM T; "), "DELETE FROM T");
+        for block in [
+            "BEGIN NULL; END;",
+            "DECLARE N NUMBER; BEGIN NULL; END;",
+            "CREATE TRIGGER T BEFORE INSERT ON A BEGIN NULL; END;",
+        ] {
+            assert_eq!(without_separator(block), block);
+        }
+    }
+
+    #[test]
+    fn a_column_has_the_type_it_was_declared_with() {
+        let of =
+            |kind, precision, scale, length, used, bytes| declared_type(kind, precision, scale, length, used, bytes);
+        assert_eq!(of("NUMBER", None, None, Some(0), None, Some(22)), "NUMBER");
+        assert_eq!(of("NUMBER", Some(12), Some(2), Some(0), None, Some(22)), "NUMBER(12,2)");
+        assert_eq!(of("NUMBER", None, Some(0), Some(0), None, Some(22)), "NUMBER(38,0)");
+        assert_eq!(of("VARCHAR", None, None, Some(20), Some("C"), Some(80)), "VARCHAR(20 CHAR)");
+        assert_eq!(of("VARCHAR", None, None, Some(20), Some("B"), Some(20)), "VARCHAR(20)");
+        assert_eq!(of("NVARCHAR2", None, None, Some(20), Some("C"), Some(40)), "NVARCHAR2(20)");
+        assert_eq!(of("RAW", None, None, Some(0), None, Some(16)), "RAW(16)");
+        assert_eq!(of("TIMESTAMP(6)", None, Some(6), Some(0), None, Some(12)), "TIMESTAMP(6)");
+    }
 
     #[test]
     fn encryption_checks_the_server_unless_told_otherwise() {

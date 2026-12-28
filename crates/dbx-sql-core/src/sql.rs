@@ -475,6 +475,7 @@ impl SqlDialectProfile {
         matches!(
             db_type,
             DatabaseType::Oracle
+                | DatabaseType::Tibero
                 | DatabaseType::Dameng
                 | DatabaseType::Gaussdb
                 | DatabaseType::Yashandb
@@ -3574,7 +3575,9 @@ enum InsertBatchSyntax {
 
 fn insert_batch_syntax(db_type: Option<&DatabaseType>) -> InsertBatchSyntax {
     match db_type {
-        Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle) => InsertBatchSyntax::OracleInsertAll,
+        Some(DatabaseType::Oracle | DatabaseType::Tibero | DatabaseType::OceanbaseOracle) => {
+            InsertBatchSyntax::OracleInsertAll
+        }
         _ => InsertBatchSyntax::MultiRowValues,
     }
 }
@@ -4448,7 +4451,8 @@ fn first_executable_sql_token_with_options(sql: &str, options: SqlParsingOptions
     next_executable_sql_token_with_options(sql, 0, options).map(|(token, _)| token)
 }
 
-fn starts_with_oracle_plsql_block(sql: &str) -> bool {
+/// Anonymous blocks and `CREATE PROCEDURE|FUNCTION|TRIGGER|PACKAGE|TYPE BODY`: their last `;` is part of them.
+pub fn starts_with_oracle_plsql_block(sql: &str) -> bool {
     OraclePlSqlBlock::parse(sql).starts_block()
 }
 

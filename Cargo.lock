@@ -2536,13 +2536,11 @@ dependencies = [
 name = "dbx-driver-tibero"
 version = "0.1.0"
 dependencies = [
- "dbx-driver-agent",
  "dbx-driver-support",
  "dbx-sql-core",
  "dbx-types",
  "futures-util",
  "hex",
- "serde",
  "serde_json",
  "tempfile",
  "tibero",
@@ -10285,9 +10283,9 @@ dependencies = [
 
 [[package]]
 name = "tibero"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f47bc039baa4b1b73709769a122f64a526dd50649290e60768773de4ff1d2ddd"
+checksum = "8002cae86f409fdfa34bc3fa979662458e5758cbb67d3ecfd88c1d819e00c0de"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",

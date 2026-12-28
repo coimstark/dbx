@@ -211,15 +211,13 @@ async fn collect_runtime_seeds(state: &AppState) -> Vec<RuntimeSeed> {
                 );
             }
             PoolKind::Tibero(client) => {
-                // The client connected, so its library is loaded, here or in the driver process.
-                let mode = if client.is_external() { "external" } else { "native" };
                 seeds.insert(
-                    format!("tibero-{mode}:{pool_key}"),
+                    format!("tibero-native:{pool_key}"),
                     RuntimeSeed {
-                        id: format!("tibero-{mode}:{pool_key}"),
+                        id: format!("tibero-native:{pool_key}"),
                         driver_key: "tibero".to_string(),
                         label: format!("Tibero ({})", client.dsn_alias),
-                        kind: mode.to_string(),
+                        kind: "native".to_string(),
                         source: "tibero-rs".to_string(),
                         status: "running".to_string(),
                         pid: None,

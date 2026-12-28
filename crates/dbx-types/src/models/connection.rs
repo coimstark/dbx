@@ -781,6 +781,16 @@ pub enum ProxyType {
 include!(concat!(env!("OUT_DIR"), "/database_type.rs"));
 
 impl DatabaseType {
+    /// The database whose generated SQL this one reads. Tibero takes Oracle's literals, data types,
+    /// `INSERT ALL`, `MERGE` and `ALTER TABLE`, and refuses or misreads what fits other databases.
+    pub fn generated_sql_dialect(self) -> Self {
+        if self == Self::Tibero {
+            Self::Oracle
+        } else {
+            self
+        }
+    }
+
     /// Profiles that share PostgreSQL's catalog and SQL semantics. Other
     /// engines may use the same wire protocol with different dialects.
     pub fn is_native_postgres_profile(self, driver_profile: Option<&str>) -> bool {
@@ -1923,12 +1933,6 @@ pub struct TiberoConnectionSettings {
     pub dsn_alias: Option<String>,
     #[serde(default, alias = "dsn_file", skip_serializing_if = "Option::is_none")]
     pub dsn_file: Option<String>,
-    #[serde(default, alias = "native_lib_dir", skip_serializing_if = "Option::is_none")]
-    pub native_lib_dir: Option<String>,
-    /// SSH destination of the computer that runs the external Tibero driver. Only from the
-    /// saved settings, never from URL parameters.
-    #[serde(default, alias = "driver_host", skip_serializing_if = "Option::is_none")]
-    pub driver_host: Option<String>,
 }
 
 fn trim_non_empty(value: Option<&str>) -> Option<String> {
@@ -1972,9 +1976,6 @@ impl ConnectionConfig {
             .or_else(|| extract_url_param(self.url_params.as_deref(), &["dsnAlias", "dsn_alias", "alias"]));
         settings.dsn_file = trim_non_empty(settings.dsn_file.as_deref())
             .or_else(|| extract_url_param(self.url_params.as_deref(), &["dsnFile", "dsn_file", "tbDsnFile"]));
-        settings.native_lib_dir = trim_non_empty(settings.native_lib_dir.as_deref())
-            .or_else(|| extract_url_param(self.url_params.as_deref(), &["nativeLibDir", "native_lib_dir"]));
-        settings.driver_host = trim_non_empty(settings.driver_host.as_deref());
         settings
     }
 
@@ -1983,8 +1984,6 @@ impl ConnectionConfig {
         let cleaned = TiberoConnectionSettings {
             dsn_alias: trim_non_empty(settings.dsn_alias.as_deref()),
             dsn_file: trim_non_empty(settings.dsn_file.as_deref()),
-            native_lib_dir: trim_non_empty(settings.native_lib_dir.as_deref()),
-            driver_host: trim_non_empty(settings.driver_host.as_deref()),
         };
         let mut ext = self.external_config.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
         if cleaned == TiberoConnectionSettings::default() {

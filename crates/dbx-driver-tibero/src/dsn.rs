@@ -1,14 +1,7 @@
-use std::sync::LazyLock;
-
 pub const DEFAULT_TIBERO_PORT: u16 = 8629;
 
-/// `TB_DSN_FILE` as the application was started with. The native client later points the variable
-/// at its own file, so nothing else may read it.
-static INHERITED_DSN_FILE: LazyLock<Option<String>> =
-    LazyLock::new(|| std::env::var("TB_DSN_FILE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()));
-
-pub fn inherited_dsn_file() -> Option<String> {
-    INHERITED_DSN_FILE.clone()
+fn inherited_dsn_file() -> Option<String> {
+    std::env::var("TB_DSN_FILE").ok().map(|file| file.trim().to_string()).filter(|file| !file.is_empty())
 }
 
 /// One `tbdsn.tbr` entry: the name shown to the user and the parenthesised definition.

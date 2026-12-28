@@ -6,21 +6,14 @@ pub use dbx_sql_core::sql;
 pub use dbx_types::types;
 
 pub mod dsn;
-pub mod runtime;
 pub mod sql_catalog;
-
-pub use runtime::{detect_runtime_status, TiberoRuntimeState, TiberoRuntimeStatus};
 
 mod client;
 pub use client::*;
-pub mod driver;
-mod external;
-pub use external::DRIVER_COMMAND_ENV;
 mod native;
 
 /// Parameter value supported by native Tibero prepared statements.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TiberoParam {
     Null,
     Text(String),

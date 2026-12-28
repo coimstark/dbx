@@ -1,6 +1,5 @@
 //! Runs statements with the Tibero SDK in this process.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tibero::{
@@ -11,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{Statement, Target};
 use crate::execution::QUERY_CANCELED;
-use crate::runtime::VENDOR_CLIENT_GUIDANCE;
 use crate::sql_catalog::{format_outcome_safe_error, is_query_returning_rows, MUTATION_OUTCOME_UNKNOWN};
 use crate::types::{QueryMessage, QueryResult};
 use crate::{TiberoParam, TiberoStreamItem};
@@ -46,9 +44,6 @@ pub(crate) fn map_tibero_error(err: TiberoError) -> String {
     if let Some(message) = err.message().map(str::trim).filter(|message| !message.is_empty()) {
         text = format!("{text}: {message}");
     }
-    if matches!(err, TiberoError::Client(_)) {
-        text = format!("{text}. {VENDOR_CLIENT_GUIDANCE}");
-    }
     text
 }
 
@@ -75,14 +70,11 @@ fn build_query(sql: &str, params: &[TiberoParam], timeout: Option<Duration>, lim
     })
 }
 
-pub(crate) async fn open(target: Target) -> Result<Pool, String> {
+pub(crate) async fn open(target: &Target) -> Result<Pool, String> {
     let mut options =
-        ConnectOptions::definition(target.definition, target.username, target.password).map_err(map_tibero_error)?;
-    if let Some(directory) = target.native_lib_dir {
-        options = options.client_directory(PathBuf::from(directory));
-    }
-    if let Some(tls) = target.tls {
-        options = options.tls(tls);
+        ConnectOptions::definition(&target.definition, &target.username, &target.password).map_err(map_tibero_error)?;
+    if let Some(tls) = &target.tls {
+        options = options.tls(tls.clone());
     }
     let connect_timeout = Duration::from_secs(target.connect_timeout_secs);
     let pool_options = PoolOptions {

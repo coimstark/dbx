@@ -139,7 +139,10 @@ pub fn get_columns_sql(schema: &str, table: &str) -> String {
                 c.DATA_PRECISION AS data_precision, \
                 c.DATA_SCALE AS data_scale, \
                 COALESCE(c.CHAR_LENGTH, c.DATA_LENGTH) AS char_length, \
-                cc.COMMENTS AS comments \
+                cc.COMMENTS AS comments, \
+                c.CHAR_USED AS char_used, \
+                c.DATA_LENGTH AS data_length, \
+                c.TABLE_NAME AS table_name \
          FROM ALL_TAB_COLUMNS c \
          LEFT JOIN ALL_COL_COMMENTS cc \
            ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME \
@@ -158,6 +161,36 @@ pub fn get_columns_sql(schema: &str, table: &str) -> String {
          WHERE c.OWNER = {owner} AND c.TABLE_NAME = {table_name} \
          ORDER BY c.COLUMN_ID"
     )
+}
+
+/// The type as it is declared: `VARCHAR(20 CHAR)`, not `VARCHAR`. A copy of the column needs all of it.
+pub fn declared_type(
+    data_type: &str,
+    precision: Option<i32>,
+    scale: Option<i32>,
+    length: Option<i32>,
+    char_used: Option<&str>,
+    data_length: Option<i32>,
+) -> String {
+    let positive = |value: Option<i32>| value.filter(|value| *value > 0);
+    match data_type.trim().to_ascii_uppercase().as_str() {
+        // `INTEGER` is a NUMBER without a precision and with a scale of 0.
+        "NUMBER" => match (positive(precision), scale) {
+            (None, None) => "NUMBER".to_string(),
+            (precision, scale) => format!("NUMBER({},{})", precision.unwrap_or(38), scale.unwrap_or(0)),
+        },
+        "FLOAT" => positive(precision).map_or("FLOAT".to_string(), |precision| format!("FLOAT({precision})")),
+        text @ ("CHAR" | "VARCHAR" | "VARCHAR2") => match (positive(length), char_used) {
+            (Some(length), Some("C")) => format!("{text}({length} CHAR)"),
+            (Some(length), _) => format!("{text}({length})"),
+            _ => text.to_string(),
+        },
+        text @ ("NCHAR" | "NVARCHAR" | "NVARCHAR2") => {
+            positive(length).map_or(text.to_string(), |length| format!("{text}({length})"))
+        }
+        "RAW" => positive(data_length).map_or("RAW".to_string(), |length| format!("RAW({length})")),
+        _ => data_type.trim().to_string(),
+    }
 }
 
 pub fn list_indexes_sql(schema: &str, table: &str) -> String {
@@ -184,6 +217,8 @@ pub fn list_indexes_sql(schema: &str, table: &str) -> String {
 pub fn list_foreign_keys_sql(schema: &str, table: &str) -> String {
     let owner = quote_string(&schema.to_ascii_uppercase());
     let table_name = dictionary_name(&owner, table);
+    // Outer joins make the server start at the table. Otherwise it may join the whole catalog first,
+    // which takes longer than a user waits in a large database.
     format!(
         "SELECT c.CONSTRAINT_NAME AS name, \
                 col.COLUMN_NAME AS column_name, \
@@ -192,9 +227,9 @@ pub fn list_foreign_keys_sql(schema: &str, table: &str) -> String {
                 rcol.COLUMN_NAME AS ref_column, \
                 c.DELETE_RULE AS delete_rule \
          FROM ALL_CONSTRAINTS c \
-         JOIN ALL_CONS_COLUMNS col ON col.OWNER = c.OWNER AND col.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
-         JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
-         JOIN ALL_CONS_COLUMNS rcol ON rcol.OWNER = r.OWNER AND rcol.CONSTRAINT_NAME = r.CONSTRAINT_NAME AND rcol.POSITION = col.POSITION \
+         LEFT JOIN ALL_CONS_COLUMNS col ON col.OWNER = c.OWNER AND col.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+         LEFT JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
+         LEFT JOIN ALL_CONS_COLUMNS rcol ON rcol.OWNER = r.OWNER AND rcol.CONSTRAINT_NAME = r.CONSTRAINT_NAME AND rcol.POSITION = col.POSITION \
          WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = {owner} AND c.TABLE_NAME = {table_name} \
          ORDER BY c.CONSTRAINT_NAME, col.POSITION"
     )
