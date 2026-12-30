@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -467,20 +468,39 @@ pub async fn list_foreign_keys(
     table: &str,
 ) -> Result<Vec<ForeignKeyInfo>, String> {
     let target_schema = if schema.trim().is_empty() { &client.default_schema } else { schema };
-    let res = execute_query(client, &list_foreign_keys_sql(target_schema, table)).await?;
-    Ok(res
-        .rows
-        .into_iter()
-        .filter_map(|row| {
-            let name = cell_str(&row, 0)?;
-            let column = cell_str(&row, 1)?;
-            let ref_schema = cell_str(&row, 2);
-            let ref_table = cell_str(&row, 3)?;
-            let ref_column = cell_str(&row, 4)?;
-            let on_delete = cell_str(&row, 5);
-            Some(ForeignKeyInfo { name, column, ref_schema, ref_table, ref_column, on_update: None, on_delete })
-        })
-        .collect())
+    let res = execute_query(client, &list_foreign_keys_sql(target_schema, Some(table))).await?;
+    Ok(res.rows.iter().filter_map(|row| foreign_key(row)).collect())
+}
+
+/// The foreign keys of every table of a schema, in one query.
+pub async fn list_foreign_keys_for_schema(
+    client: &TiberoClient,
+    schema: &str,
+) -> Result<HashMap<String, Vec<ForeignKeyInfo>>, String> {
+    let target_schema = if schema.trim().is_empty() { &client.default_schema } else { schema };
+    let res = execute_query(client, &list_foreign_keys_sql(target_schema, None)).await?;
+    if res.truncated {
+        return Err("The schema has more foreign keys than one query may return".to_string());
+    }
+    let mut keys: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
+    for row in &res.rows {
+        if let (Some(key), Some(table)) = (foreign_key(row), cell_str(row, 6)) {
+            keys.entry(table).or_default().push(key);
+        }
+    }
+    Ok(keys)
+}
+
+fn foreign_key(row: &[serde_json::Value]) -> Option<ForeignKeyInfo> {
+    Some(ForeignKeyInfo {
+        name: cell_str(row, 0)?,
+        column: cell_str(row, 1)?,
+        ref_schema: cell_str(row, 2),
+        ref_table: cell_str(row, 3)?,
+        ref_column: cell_str(row, 4)?,
+        on_update: None,
+        on_delete: cell_str(row, 5),
+    })
 }
 
 pub async fn list_constraints(client: &TiberoClient, schema: &str, table: &str) -> Result<Vec<ConstraintInfo>, String> {

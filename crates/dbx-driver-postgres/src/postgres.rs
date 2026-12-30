@@ -6941,6 +6941,32 @@ pub async fn list_foreign_keys_for_relations(
     .await
 }
 
+/// The foreign keys of every table of a schema, by table.
+pub async fn list_foreign_keys_for_schema(
+    pool: &Pool,
+    schema: &str,
+) -> Result<HashMap<String, Vec<ForeignKeyInfo>>, String> {
+    let relations: Vec<(String, String)> = {
+        let client = checkout_postgres_client(pool, None, super::connection_timeout()).await?;
+        let rows = postgres_query_cached(
+            &EncodingClient::new(&client),
+            "SELECT DISTINCT c.relname FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE con.contype = 'f' AND n.nspname = $1",
+            &[&schema],
+        )
+        .await
+        .map_err(pg_error_to_string)?;
+        rows.iter().map(|row| (schema.to_string(), pg_row_try_string(row, 0))).collect()
+    };
+    if relations.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys = list_foreign_keys_for_relations(pool, &relations).await?;
+    Ok(keys.into_iter().map(|((_, table), keys)| (table, keys)).collect())
+}
+
 pub async fn list_foreign_keys_for_relations_with_sql(
     client: &deadpool_postgres::Client,
     sql: &str,

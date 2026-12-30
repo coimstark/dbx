@@ -214,9 +214,11 @@ pub fn list_indexes_sql(schema: &str, table: &str) -> String {
     )
 }
 
-pub fn list_foreign_keys_sql(schema: &str, table: &str) -> String {
+/// The foreign keys of one table, or of the whole schema.
+pub fn list_foreign_keys_sql(schema: &str, table: Option<&str>) -> String {
     let owner = quote_string(&schema.to_ascii_uppercase());
-    let table_name = dictionary_name(&owner, table);
+    let of_table =
+        table.map(|table| format!("AND c.TABLE_NAME = {} ", dictionary_name(&owner, table))).unwrap_or_default();
     // Outer joins make the server start at the table. Otherwise it may join the whole catalog first,
     // which takes longer than a user waits in a large database.
     format!(
@@ -225,12 +227,13 @@ pub fn list_foreign_keys_sql(schema: &str, table: &str) -> String {
                 r.OWNER AS ref_schema, \
                 r.TABLE_NAME AS ref_table, \
                 rcol.COLUMN_NAME AS ref_column, \
-                c.DELETE_RULE AS delete_rule \
+                c.DELETE_RULE AS delete_rule, \
+                c.TABLE_NAME AS table_name \
          FROM ALL_CONSTRAINTS c \
          LEFT JOIN ALL_CONS_COLUMNS col ON col.OWNER = c.OWNER AND col.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
          LEFT JOIN ALL_CONSTRAINTS r ON r.OWNER = c.R_OWNER AND r.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME \
          LEFT JOIN ALL_CONS_COLUMNS rcol ON rcol.OWNER = r.OWNER AND rcol.CONSTRAINT_NAME = r.CONSTRAINT_NAME AND rcol.POSITION = col.POSITION \
-         WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = {owner} AND c.TABLE_NAME = {table_name} \
+         WHERE c.CONSTRAINT_TYPE = 'R' AND c.OWNER = {owner} {of_table}\
          ORDER BY c.CONSTRAINT_NAME, col.POSITION"
     )
 }
@@ -440,7 +443,8 @@ mod tests {
             list_objects_sql("APP"),
             get_columns_sql("APP", "T"),
             list_indexes_sql("APP", "T"),
-            list_foreign_keys_sql("APP", "T"),
+            list_foreign_keys_sql("APP", Some("T")),
+            list_foreign_keys_sql("APP", None),
             list_constraints_sql("APP", "T"),
             list_triggers_sql("APP", "T"),
             object_source_sql("APP", "P", "PROCEDURE"),

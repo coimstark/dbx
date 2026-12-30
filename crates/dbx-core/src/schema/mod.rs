@@ -11182,7 +11182,16 @@ pub async fn list_foreign_keys_for_database_core(
             PoolKind::Mysql(_, _) => {
                 Err("Database-wide foreign-key metadata is not supported for this MySQL variant".to_string())
             }
-            _ => Err("Database-wide foreign-key metadata requires a native MySQL connection".to_string()),
+            PoolKind::Tibero(client) => db::tibero::list_foreign_keys_for_schema(client, schema).await,
+            // CockroachDB, openGauss and others answer other catalog queries.
+            PoolKind::Postgres(p)
+                if db_config.as_ref().is_some_and(|config| {
+                    config.db_type == DatabaseType::Postgres && !is_opengauss_constraint_config(config)
+                }) =>
+            {
+                db::postgres::list_foreign_keys_for_schema(p, schema).await
+            }
+            _ => Err("Foreign keys of a whole database cannot be read in one query on this connection".to_string()),
         }
     })
     .await
