@@ -205,6 +205,7 @@ pub(crate) fn affected_result(affected_rows: u64, start: Instant) -> QueryResult
         spatial_values: Vec::new(),
         rows: Vec::new(),
         raw_key_cells: Vec::new(),
+        raw_blob_cells: None,
         affected_rows,
         execution_time_ms: start.elapsed().as_millis(),
         server_execute_time_us: None,
