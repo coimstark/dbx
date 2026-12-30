@@ -198,6 +198,21 @@ pub async fn execute_query(client: &TiberoClient, sql: &str) -> Result<QueryResu
     execute_query_with_options(client, sql, &[], Some(MAX_ROWS), client.inner.query_timeout, None).await
 }
 
+/// The values bound to the statement of the user.
+fn bound_params() -> Vec<TiberoParam> {
+    use dbx_driver_support::bound::BoundValue;
+    let values = dbx_driver_support::bound::bound_values().unwrap_or_default();
+    let values = values.into_iter().map(|value| match value {
+        BoundValue::Null => TiberoParam::Null,
+        BoundValue::Integer(number) => TiberoParam::Integer(number),
+        // Tibero has no truth values in SQL.
+        BoundValue::Boolean(flag) => TiberoParam::Integer(i64::from(flag)),
+        BoundValue::Decimal(text) => TiberoParam::Decimal(text),
+        BoundValue::Text(text) | BoundValue::Date(text) | BoundValue::Timestamp(text) => TiberoParam::Text(text),
+    });
+    values.collect()
+}
+
 pub async fn execute_query_with_options(
     client: &TiberoClient,
     sql: &str,
@@ -211,6 +226,8 @@ pub async fn execute_query_with_options(
     }
     refuse_write_when_read_only(client, sql)?;
     let timeout = timeout.or(client.inner.query_timeout);
+    let bound = bound_params();
+    let params = if params.is_empty() { &bound } else { params };
     let statement = Statement { sql, params, max_rows: max_rows.unwrap_or(MAX_ROWS), timeout };
     let cancel = cancel.unwrap_or_default();
     let mut connection = tokio::select! {

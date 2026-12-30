@@ -772,6 +772,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn values_are_bound_and_never_part_of_the_statement() {
+        use dbx_driver_support::bound::{with_bound_values, BoundValue};
+        let pool = connect_path(":memory:").await.expect("connect in-memory SQLite");
+        execute_query(&pool, "create table t (n integer, price decimal(10,2), name text)").await.unwrap();
+        let evil = "'); drop table t; --";
+        let values = vec![BoundValue::Integer(7), BoundValue::Decimal("12.5".into()), BoundValue::Text(evil.into())];
+        let written = with_bound_values(values, execute_query(&pool, "insert into t values (?, ?, ?)")).await.unwrap();
+        assert_eq!(written.affected_rows, 1);
+        let values = vec![BoundValue::Text(evil.into()), BoundValue::Decimal("12.50".into())];
+        let found = with_bound_values(values, execute_query(&pool, "select n from t where name = ? and price = ?"));
+        assert_eq!(found.await.unwrap().rows, vec![vec![serde_json::json!(7)]]);
+        let values = vec![BoundValue::Decimal("12.50".into())];
+        let typed = with_bound_values(values, execute_query(&pool, "select typeof(?)")).await.unwrap();
+        assert_eq!(typed.rows, vec![vec![serde_json::json!("real")]]);
+        let missing = with_bound_values(vec![BoundValue::Null], execute_query(&pool, "select ? is null, ?")).await;
+        assert!(missing.is_err(), "a place without a value is an error");
+    }
+
+    #[tokio::test]
     async fn connect_path_supports_memory_database_across_statements() {
         let pool = connect_path(":memory:").await.expect("connect in-memory SQLite");
 
@@ -3339,9 +3358,11 @@ pub async fn execute_query_with_max_rows(
     let pool = pool.clone();
     // 阻塞线程不继承异步任务上下文，远程worker仍只请求当前页。
     let budget = super::QuerySnapshotBudget::current();
-    tokio::task::spawn_blocking(move || execute_query_blocking(&pool, &sql, max_rows, budget))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(dbx_driver_support::bound::with_same_values(move || {
+        execute_query_blocking(&pool, &sql, max_rows, budget)
+    }))
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Progress-aware variant of [`execute_query_with_max_rows`] for long transfers.
@@ -3383,7 +3404,7 @@ pub async fn execute_query_with_max_rows_progress_and_foreign_key_policy(
     let clock_for_query = progress_clock.clone();
     crate::execution::await_stream_with_progress_timeout(
         async move {
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(dbx_driver_support::bound::with_same_values(move || {
                 execute_query_blocking_with_foreign_key_policy(
                     &pool,
                     &sql,
@@ -3392,7 +3413,7 @@ pub async fn execute_query_with_max_rows_progress_and_foreign_key_policy(
                     skip_foreign_key_checks,
                     None,
                 )
-            })
+            }))
             .await
             .map_err(|e| e.to_string())?
         },
@@ -3450,6 +3471,34 @@ impl Drop for SqliteForeignKeyGuard<'_> {
     }
 }
 
+/// A decimal without the zeros at its end.
+fn plain(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+/// The values bound to the statement of the user.
+fn bound_params() -> Vec<rusqlite::types::Value> {
+    use dbx_driver_support::bound::BoundValue;
+    use rusqlite::types::Value;
+    let values = dbx_driver_support::bound::bound_values().unwrap_or_default();
+    let values = values.into_iter().map(|value| match value {
+        BoundValue::Null => Value::Null,
+        BoundValue::Integer(number) => Value::Integer(number),
+        BoundValue::Boolean(flag) => Value::Integer(i64::from(flag)),
+        // SQLite has no decimals of its own. A number that a double cannot hold stays text.
+        BoundValue::Decimal(text) => match text.parse::<f64>() {
+            Ok(number) if number.to_string() == plain(&text) => Value::Real(number),
+            _ => Value::Text(text),
+        },
+        BoundValue::Text(text) | BoundValue::Date(text) | BoundValue::Timestamp(text) => Value::Text(text),
+    });
+    values.collect()
+}
+
 fn execute_query_blocking(
     pool: &SqliteHandle,
     sql: &str,
@@ -3481,7 +3530,7 @@ fn execute_query_blocking_with_foreign_key_policy(
                 .map(|column| column.decl_type().unwrap_or_default().to_string())
                 .collect::<Vec<_>>();
             let row_limit = budget.as_mut().map_or(row_limit, |limit| limit.include_columns(&columns, &column_types));
-            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(bound_params())).map_err(|e| e.to_string())?;
             let mut result_rows = Vec::new();
             // Bounded MCP/AI snapshots are read-only. Do not allocate grid-only metadata outside their byte budget.
             let mut locators = budget.is_none().then(super::SqliteBlobLocators::default);
@@ -3556,7 +3605,12 @@ fn execute_query_blocking_with_foreign_key_policy(
                 messages: Vec::new(),
             }
         } else {
-            fk_guard.conn.execute_batch(sql).map_err(|e| e.to_string())?;
+            let bound = bound_params();
+            if bound.is_empty() {
+                fk_guard.conn.execute_batch(sql).map_err(|e| e.to_string())?;
+            } else {
+                fk_guard.conn.execute(sql, rusqlite::params_from_iter(bound)).map_err(|e| e.to_string())?;
+            }
             QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),

@@ -2119,7 +2119,48 @@ fn postgres_typed_params<'a>(
 
 async fn postgres_query_unnamed(client: &deadpool_postgres::Client, sql: &str) -> Result<RowStream, PgError> {
     let client = &EncodingClient::new(client);
-    client.query_typed_raw(sql, std::iter::empty::<(&(dyn tokio_postgres::types::ToSql + Sync), Type)>()).await
+    let bound = bound_text_values();
+    client.query_typed_raw(sql, typed_by_the_server(&bound)).await
+}
+
+/// A value in the text form of PostgreSQL. The server chooses the type, as for a quoted constant.
+#[derive(Debug)]
+struct TextValue(Option<String>);
+
+impl tokio_postgres::types::ToSql for TextValue {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(match &self.0 {
+            Some(text) => {
+                out.extend_from_slice(text.as_bytes());
+                tokio_postgres::types::IsNull::No
+            }
+            None => tokio_postgres::types::IsNull::Yes,
+        })
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+fn typed_by_the_server(values: &[TextValue]) -> Vec<(&(dyn tokio_postgres::types::ToSql + Sync), Type)> {
+    values.iter().map(|value| (value as &(dyn tokio_postgres::types::ToSql + Sync), Type::UNKNOWN)).collect()
+}
+
+/// The values bound to the statement of the user. Without any, an empty list.
+fn bound_text_values() -> Vec<TextValue> {
+    let values = dbx_driver_support::bound::bound_values().unwrap_or_default();
+    values.iter().map(|value| TextValue(value.as_text())).collect()
 }
 
 async fn postgres_query_cached(
@@ -2310,7 +2351,8 @@ async fn start_postgres_select_stream(
         return Ok(PostgresSelectStreamOutcome::TextFallback { column_types: metadata.column_types, unsupported_type });
     }
 
-    let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+    let bound = bound_text_values();
+    let params: Vec<_> = bound.iter().map(|value| value as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
     match client.query_raw(&stmt, params).await {
         Ok(stream) => postgres_select_stream_outcome(stream),
         Err(err) if should_fallback_postgres_missing_prepared_statement(&err) => {
@@ -11713,7 +11755,8 @@ async fn execute_query_with_max_rows_inner(
     let _notice_subscription = subscribe_postgres_notices(client).await;
 
     let result = if postgres_statement_returns_rows(sql) {
-        if prefer_text_protocol {
+        // The text protocol has no place for values.
+        if prefer_text_protocol && !dbx_driver_support::bound::has_bound_values() {
             execute_select_text(client, sql, start, row_limit, None, progress_clock.as_deref()).await
         } else {
             execute_select_query_with_progress(client, sql, start, row_limit, progress_clock.as_deref(), force_unnamed)
@@ -11723,7 +11766,10 @@ async fn execute_query_with_max_rows_inner(
         // Grid writes have no bind parameters. Sending Parse and Bind together
         // keeps the statement on one backend when a transaction pool releases
         // its server connection between protocol round trips.
-        let affected = if force_unnamed || starts_with_executable_sql_keyword(sql, &["INSERT", "UPDATE", "DELETE"]) {
+        let bound = bound_text_values();
+        let affected = if !bound.is_empty() {
+            client.execute_typed(sql, &typed_by_the_server(&bound)).await
+        } else if force_unnamed || starts_with_executable_sql_keyword(sql, &["INSERT", "UPDATE", "DELETE"]) {
             client.execute_typed(sql, &[]).await
         } else {
             client.execute(sql, &[]).await

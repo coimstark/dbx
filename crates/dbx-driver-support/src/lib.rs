@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 pub use dbx_platform::path_utils;
 pub use dbx_types::{models, types};
 
+pub mod bound;
 pub mod db;
 pub mod ddl_scan;
 pub mod dns_cache;

@@ -8263,6 +8263,45 @@ async fn advance_to_result_set_with_columns(
     Ok(!result.columns_ref().is_empty())
 }
 
+fn empty_mysql_result() -> QueryResult {
+    QueryResult {
+        raw_key_cells: Vec::new(),
+        raw_blob_cells: None,
+        columns: Vec::new(),
+        column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
+        column_sortables: Vec::new(),
+        spatial_columns: Vec::new(),
+        spatial_values: Vec::new(),
+        rows: Vec::new(),
+        affected_rows: 0,
+        execution_time_ms: 0,
+        server_execute_time_us: None,
+        query_timings_ms: None,
+        truncated: false,
+        session_id: None,
+        has_more: false,
+        elasticsearch_raw_body: None,
+        messages: Vec::new(),
+    }
+}
+
+/// The values bound to the statement of the user.
+fn bound_params() -> mysql_async::Params {
+    use dbx_driver_support::bound::BoundValue;
+    use mysql_async::Value;
+    let Some(values) = dbx_driver_support::bound::bound_values() else { return mysql_async::Params::Empty };
+    let values = values.into_iter().map(|value| match value {
+        BoundValue::Null => Value::NULL,
+        BoundValue::Integer(number) => Value::Int(number),
+        BoundValue::Boolean(flag) => Value::Int(i64::from(flag)),
+        BoundValue::Text(text) | BoundValue::Decimal(text) | BoundValue::Date(text) | BoundValue::Timestamp(text) => {
+            Value::Bytes(text.into_bytes())
+        }
+    });
+    mysql_async::Params::Positional(values.collect())
+}
+
 async fn execute_result_set_with_prepared_protocol_on_conn(
     conn: &mut mysql_async::Conn,
     sql: &str,
@@ -8277,7 +8316,7 @@ async fn execute_result_set_with_prepared_protocol_on_conn(
 ) -> Result<MySqlQueryResult, String> {
     let diagnostics_enabled = diagnostic_trace_id.is_some() && log::log_enabled!(log::Level::Info);
     let dispatch_started_at = diagnostics_enabled.then(Instant::now);
-    let mut result = conn.exec_iter(sql, ()).await.map_err(|e| e.to_string())?;
+    let mut result = conn.exec_iter(sql, bound_params()).await.map_err(|e| e.to_string())?;
     let dispatch_ms = dispatch_started_at.map_or(0, |started_at| started_at.elapsed().as_millis());
     let columns: Vec<String> = result.columns_ref().iter().map(|c| c.name_str().to_string()).collect();
     let column_types = effective_mysql_column_types(result.columns_ref(), opaque_types);
@@ -9219,7 +9258,9 @@ async fn execute_query_on_conn_with_limits_progress_resolved(
     let row_limit = query_result_row_limit(max_rows);
 
     if is_result_set_query(sql, dialect) {
-        if bare || prefers_text_protocol_query(sql, dialect) {
+        // The text protocol has no place for values.
+        let bound = dbx_driver_support::bound::has_bound_values();
+        if !bound && (bare || prefers_text_protocol_query(sql, dialect)) {
             execute_result_set_with_text_protocol_on_conn(
                 conn,
                 sql,
@@ -9249,7 +9290,7 @@ async fn execute_query_on_conn_with_limits_progress_resolved(
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if mysql_error_should_retry_with_text_protocol(&err) => {
+                Err(err) if !bound && mysql_error_should_retry_with_text_protocol(&err) => {
                     execute_result_set_with_text_protocol_on_conn(
                         conn,
                         sql,
@@ -9267,6 +9308,13 @@ async fn execute_query_on_conn_with_limits_progress_resolved(
                 Err(err) => Err(err),
             }
         }
+    } else if dbx_driver_support::bound::has_bound_values() {
+        conn.exec_drop(sql, bound_params()).await.map_err(|e| e.to_string())?;
+        Ok(MySqlQueryResult::exact(QueryResult {
+            affected_rows: conn.affected_rows(),
+            execution_time_ms: start.elapsed().as_millis(),
+            ..empty_mysql_result()
+        }))
     } else {
         let mut query_sql = sql.to_string();
         let mut previous_explicit_timestamp_defaults =

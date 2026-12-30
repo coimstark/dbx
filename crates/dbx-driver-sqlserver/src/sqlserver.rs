@@ -4820,6 +4820,21 @@ pub async fn execute_query_with_max_rows_progress(
     .await
 }
 
+/// The values bound to the statement of the user. Decimals and dates go as text, which the server
+/// converts to the type of the column they are compared with.
+fn bound_params() -> Vec<Box<dyn tiberius::ToSql + Send + Sync>> {
+    use dbx_driver_support::bound::BoundValue;
+    let values = dbx_driver_support::bound::bound_values().unwrap_or_default();
+    let values = values.into_iter().map(|value| -> Box<dyn tiberius::ToSql + Send + Sync> {
+        match value {
+            BoundValue::Integer(number) => Box::new(number),
+            BoundValue::Boolean(flag) => Box::new(flag),
+            other => Box::new(other.as_text()),
+        }
+    });
+    values.collect()
+}
+
 async fn execute_query_with_max_rows_inner(
     client: &mut SqlServerClient,
     sql: &str,
@@ -4840,7 +4855,9 @@ async fn execute_query_with_max_rows_inner(
             Err(_) => SqlServerUnsafeTypeQuery::plain(sql),
         };
         let (result, messages) = capture_sqlserver_messages(async {
-            let stream = sqlserver_driver_result(client.query(query.sql.as_str(), &[])).await?;
+            let bound = bound_params();
+            let bound: Vec<_> = bound.iter().map(|value| value.as_ref() as &dyn tiberius::ToSql).collect();
+            let stream = sqlserver_driver_result(client.query(query.sql.as_str(), &bound)).await?;
             let (result, stopped_early) = sqlserver_driver_result(collect_first_result_limited(
                 stream,
                 start,
@@ -4862,10 +4879,12 @@ async fn execute_query_with_max_rows_inner(
         let mut result = query_result_with_server_messages(result, messages);
         strip_dbx_sqlserver_row_number_column(&mut result, sql);
         Ok(result)
-    } else if !sqlserver_batch_can_use_execute(sql) {
+    } else if !dbx_driver_support::bound::has_bound_values() && !sqlserver_batch_can_use_execute(sql) {
         execute_simple_batch_first_result_with_max_rows(client, sql, max_rows).await
     } else {
-        let (result, messages) = capture_sqlserver_messages(sqlserver_driver_result(client.execute(sql, &[]))).await;
+        let bound = bound_params();
+        let bound: Vec<_> = bound.iter().map(|value| value.as_ref() as &dyn tiberius::ToSql).collect();
+        let (result, messages) = capture_sqlserver_messages(sqlserver_driver_result(client.execute(sql, &bound))).await;
         let result = result?;
         Ok(query_result_with_server_messages(
             QueryResult {

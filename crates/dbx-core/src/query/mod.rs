@@ -3900,6 +3900,26 @@ pub async fn execute_sql_statement_with_options(
         .map_err(QueryExecutionError::into_legacy_string)
 }
 
+/// Runs one statement with values that its driver binds. `sql` has the markers of
+/// [`dbx_drivers::bound::marker`]. The checks, the schema, the timeout and cancelling are those of
+/// [`execute_sql_statement_with_options`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sql_statement_with_bound_values(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    sql: &str,
+    values: Vec<dbx_drivers::bound::BoundValue>,
+    schema: Option<&str>,
+    cancel_token: Option<CancellationToken>,
+    options: QueryExecutionOptions,
+) -> Result<ExecuteMultiResult, String> {
+    let run = execute_sql_statement_with_options(state, connection_id, database, sql, schema, cancel_token, options);
+    dbx_drivers::bound::with_bound_values(values, run)
+        .await
+        .map(|result| ExecuteMultiResult::success_with_index(result, 0))
+}
+
 async fn execute_postgres_drop_database(
     state: &AppState,
     connection_id: &str,

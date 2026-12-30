@@ -14,6 +14,7 @@ pub use dbx_driver_agent::{
     backend_error, database_capabilities, oracle_oci,
 };
 pub mod db;
+pub use dbx_driver_support::bound;
 pub use dbx_driver_support::execution;
 pub mod metadata;
 pub use dbx_driver_mongodb::{mongo_oidc, mongo_shell};
