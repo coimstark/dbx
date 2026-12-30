@@ -11,8 +11,8 @@
 
 use dbx_driver_tibero::{
     begin_transaction, close, connect, execute_query, execute_query_with_options, get_columns, get_object_source,
-    list_databases, list_objects, list_schemas, list_tables, list_triggers, stream_first_result_set, test_connection,
-    TiberoClient, TiberoStreamItem,
+    list_databases, list_foreign_keys, list_foreign_keys_for_schema, list_objects, list_schemas, list_tables,
+    list_triggers, stream_first_result_set, test_connection, TiberoClient, TiberoStreamItem,
 };
 use dbx_types::models::connection::ConnectionConfig;
 use std::collections::HashMap;
@@ -333,6 +333,32 @@ async fn check_definitions(report: &mut Report, client: &TiberoClient) {
 }
 
 /// All of this happens on connections that go through the proxy.
+/// Read at once, the foreign keys of a schema are the same as table by table, and arrive in time.
+async fn check_foreign_keys(report: &mut Report, client: &TiberoClient) {
+    let sql = "SELECT OWNER FROM (SELECT OWNER, COUNT(*) AS N FROM ALL_CONSTRAINTS WHERE CONSTRAINT_TYPE = 'R' \
+               GROUP BY OWNER ORDER BY N DESC) WHERE ROWNUM <= 2";
+    let read = async {
+        let mut same = 0;
+        for row in execute_query(client, sql).await?.rows {
+            let schema = row[0].as_str().unwrap_or_default().to_string();
+            let start = Instant::now();
+            let at_once = list_foreign_keys_for_schema(client, &schema).await?;
+            println!("      the keys of {} tables in {} ms", at_once.len(), start.elapsed().as_millis());
+            for (table, keys) in at_once.iter().take(5) {
+                let of_table = list_foreign_keys(client, &schema, table).await?;
+                if format!("{keys:?}") != format!("{of_table:?}") {
+                    return Ok(false);
+                }
+                same += 1;
+            }
+        }
+        Ok::<_, String>(same > 0)
+    };
+    if let Some(same) = report.record("foreign keys of a schema at once", read.await) {
+        report.check("they are the same table by table", same);
+    }
+}
+
 async fn check_recovery(report: &mut Report, config: &ConnectionConfig) {
     let server = (config.host.clone(), config.port);
     let Ok(proxy) = Proxy::start(0, server.clone()).await else { return report.check("start the proxy", false) };
@@ -415,6 +441,7 @@ async fn native_tibero_read_only() {
     report.record("health check", test_connection(&client).await);
     check_schemas(&mut report, &config, &client).await;
     check_definitions(&mut report, &client).await;
+    check_foreign_keys(&mut report, &client).await;
     expect_text(&mut report, &client, "integer", "SELECT 1 FROM DUAL", "1").await;
     expect_text(
         &mut report,

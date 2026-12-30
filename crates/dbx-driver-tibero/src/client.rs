@@ -13,7 +13,7 @@ use crate::native::{self, map_tibero_error};
 use crate::sql_catalog::{
     declared_type, explain_plan_sql, fetch_explain_plan_sql, format_plan_rows, get_columns_sql, list_constraints_sql,
     list_foreign_keys_sql, list_indexes_sql, list_objects_sql, list_schemas_sql, list_tables_sql, list_triggers_sql,
-    object_source_sql, set_current_schema_sql,
+    object_source_sql, schema_foreign_keys_sql, set_current_schema_sql,
 };
 use crate::types::{
     ColumnInfo, ConstraintInfo, DatabaseInfo, ForeignKeyInfo, IndexInfo, ObjectInfo, QueryResult, TableInfo,
@@ -468,27 +468,54 @@ pub async fn list_foreign_keys(
     table: &str,
 ) -> Result<Vec<ForeignKeyInfo>, String> {
     let target_schema = if schema.trim().is_empty() { &client.default_schema } else { schema };
-    let res = execute_query(client, &list_foreign_keys_sql(target_schema, Some(table))).await?;
+    let res = execute_query(client, &list_foreign_keys_sql(target_schema, table)).await?;
     Ok(res.rows.iter().filter_map(|row| foreign_key(row)).collect())
 }
 
-/// The foreign keys of every table of a schema, in one query.
+/// The foreign keys of every table of a schema.
 pub async fn list_foreign_keys_for_schema(
     client: &TiberoClient,
     schema: &str,
 ) -> Result<HashMap<String, Vec<ForeignKeyInfo>>, String> {
     let target_schema = if schema.trim().is_empty() { &client.default_schema } else { schema };
-    let res = execute_query(client, &list_foreign_keys_sql(target_schema, None)).await?;
-    if res.truncated {
+    let [keys, referenced] = schema_foreign_keys_sql(target_schema);
+    let (keys, referenced) = (execute_query(client, &keys).await?, execute_query(client, &referenced).await?);
+    if keys.truncated || referenced.truncated {
         return Err("The schema has more foreign keys than one query may return".to_string());
     }
-    let mut keys: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
-    for row in &res.rows {
-        if let (Some(key), Some(table)) = (foreign_key(row), cell_str(row, 6)) {
-            keys.entry(table).or_default().push(key);
+    Ok(join_foreign_keys(&keys.rows, &referenced.rows))
+}
+
+/// Puts the two halves of [`schema_foreign_keys_sql`] together. A key to a table that the login may not
+/// see is left out.
+fn join_foreign_keys(
+    keys: &[Vec<serde_json::Value>],
+    referenced: &[Vec<serde_json::Value>],
+) -> HashMap<String, Vec<ForeignKeyInfo>> {
+    let columns: HashMap<_, _> = referenced
+        .iter()
+        .map(|row| ((cell_str(row, 0), cell_str(row, 1), cell_str(row, 2)), (cell_str(row, 3), cell_str(row, 4))))
+        .collect();
+    let mut by_table: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
+    for row in keys {
+        let place = (cell_str(row, 2), cell_str(row, 3), cell_str(row, 4));
+        let (Some(name), Some(column), Some(table)) = (cell_str(row, 0), cell_str(row, 1), cell_str(row, 6)) else {
+            continue;
+        };
+        if let Some((Some(ref_table), Some(ref_column))) = columns.get(&place).cloned() {
+            let (ref_schema, on_delete) = (place.0, cell_str(row, 5));
+            by_table.entry(table).or_default().push(ForeignKeyInfo {
+                name,
+                column,
+                ref_schema,
+                ref_table,
+                ref_column,
+                on_update: None,
+                on_delete,
+            });
         }
     }
-    Ok(keys)
+    by_table
 }
 
 fn foreign_key(row: &[serde_json::Value]) -> Option<ForeignKeyInfo> {
@@ -676,6 +703,26 @@ pub async fn explain_query(client: &TiberoClient, sql: &str, timeout: Option<Dur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_columns_of_a_foreign_key_meet_the_ones_they_refer_to() {
+        let rows = |rows: serde_json::Value| serde_json::from_value::<Vec<Vec<serde_json::Value>>>(rows).unwrap();
+        let keys = rows(serde_json::json!([
+            ["FK", "A", "APP", "PK", "1", "CASCADE", "CHILD"],
+            ["FK", "B", "APP", "PK", "2", "CASCADE", "CHILD"],
+            ["FK_HIDDEN", "C", "OTHER", "PK", "1", null, "CHILD"],
+        ]));
+        // In any order, and with a constraint of the same name in another schema.
+        let referenced = rows(serde_json::json!([
+            ["APP", "PK", "2", "PARENT", "Y"],
+            ["THIRD", "PK", "1", "WRONG", "Z"],
+            ["APP", "PK", "1", "PARENT", "X"],
+        ]));
+        let found = join_foreign_keys(&keys, &referenced);
+        let columns: Vec<_> =
+            found["CHILD"].iter().map(|key| (&*key.column, &*key.ref_table, &*key.ref_column)).collect();
+        assert_eq!(columns, [("A", "PARENT", "X"), ("B", "PARENT", "Y")]);
+    }
 
     #[test]
     fn the_sequence_of_an_identity_column_is_no_default() {
