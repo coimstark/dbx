@@ -186,6 +186,10 @@ pub fn excel_temporal_serial(
     if date >= NaiveDate::from_ymd_opt(1900, 3, 1)? {
         serial += 1.0;
     }
+    // Excel keeps milliseconds. A finer time would lose its last digits without a word, so it stays text.
+    if time.nanosecond() % 1_000_000 != 0 {
+        return None;
+    }
     let seconds = time.num_seconds_from_midnight() as f64 + f64::from(time.nanosecond()) / 1_000_000_000.0;
     Some((serial + seconds / 86_400.0, kind))
 }
@@ -393,6 +397,15 @@ pub fn normalize_temporal_import_value(value: &Value, data_type: Option<&str>, p
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn excel_serial_is_only_for_what_excel_can_hold() {
+        let serial = |value: &str| excel_temporal_serial(value, Some("timestamp"), None);
+        assert!(serial("2026-12-31 23:59:59").is_some());
+        assert!(serial("2026-12-31 23:59:59.123").is_some());
+        assert!(serial("2026-12-31 23:59:59.123000").is_some());
+        assert_eq!(serial("2026-12-31 23:59:59.123456"), None);
+    }
 
     #[test]
     fn formats_driver_epoch_timestamps_like_the_current_page_export() {
