@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextEncoding(pub &'static encoding_rs::Encoding);
@@ -529,6 +529,8 @@ impl ToSql for Param<'_> {
         let null = self.inner.to_sql_checked(ty, &mut buffer)?;
         if matches!(null, IsNull::No) {
             if let Some(e) = self.encoding {
+                // A value in its text form is text, whatever type the server gives it.
+                let ty = if matches!(self.encode_format(ty), Format::Text) { &Type::TEXT } else { ty };
                 out.extend(e.transform(ty, &buffer, true).map_err(std::io::Error::other)?);
             } else {
                 out.extend(buffer);
@@ -538,6 +540,9 @@ impl ToSql for Param<'_> {
     }
     fn accepts(_: &Type) -> bool {
         true
+    }
+    fn encode_format(&self, ty: &Type) -> Format {
+        self.inner.encode_format(ty)
     }
     tokio_postgres::types::to_sql_checked!();
 }

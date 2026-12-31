@@ -1,6 +1,7 @@
 use super::*;
 
-enum Output {
+enum Output<'a> {
+    Receiver(&'a dyn RowReceiver),
     Text(BufWriter<File>, String),
     Json(JsonStreamWriter),
     Sql(Box<SqlInsertWriter>),
@@ -10,15 +11,26 @@ enum Output {
 pub(super) struct QueryResultExportWriter<'a> {
     request: &'a QueryResultExportRequest,
     format: String,
-    output: Output,
+    output: Output<'a>,
     columns: Vec<String>,
     column_types: Vec<String>,
     initialized: bool,
 }
 
 impl<'a> QueryResultExportWriter<'a> {
-    pub(super) fn new(request: &'a QueryResultExportRequest, externally_staged: bool) -> Result<Self, String> {
+    pub(super) fn new(request: &'a QueryResultExportRequest, destination: Destination<'a>) -> Result<Self, String> {
         let format = request.format.to_lowercase();
+        if let Destination::Receiver(receiver) = destination {
+            let output = Output::Receiver(receiver);
+            return Ok(Self {
+                request,
+                format,
+                output,
+                columns: Vec::new(),
+                column_types: Vec::new(),
+                initialized: false,
+            });
+        }
         let output = match format.as_str() {
             "csv" | "txt" => {
                 let mut file = BufWriter::new(
@@ -29,8 +41,10 @@ impl<'a> QueryResultExportWriter<'a> {
                 }
                 Output::Text(file, String::new())
             }
-            "json" => Output::Json(JsonStreamWriter::create_for_export(request, externally_staged)?),
-            "sql" => Output::Sql(Box::new(SqlInsertWriter::create_for_export(request, externally_staged)?)),
+            "json" => Output::Json(JsonStreamWriter::create_for_export(request, destination.is_externally_staged())?),
+            "sql" => {
+                Output::Sql(Box::new(SqlInsertWriter::create_for_export(request, destination.is_externally_staged())?))
+            }
             "xlsx" => Output::Xlsx(None),
             _ => return Err(format!("Unsupported streaming query-result export format: {format}")),
         };
@@ -50,6 +64,7 @@ impl<'a> QueryResultExportWriter<'a> {
         self.column_types =
             resolve_export_column_types(columns, column_types, self.request.export_column_types.as_deref());
         match &mut self.output {
+            Output::Receiver(receiver) => receiver.columns(columns, &self.column_types)?,
             Output::Text(file, _) => {
                 let header = format_text_export_header(
                     &self.format,
@@ -93,6 +108,7 @@ impl<'a> QueryResultExportWriter<'a> {
             self.request.date_time_format.as_deref(),
         );
         match &mut self.output {
+            Output::Receiver(receiver) => receiver.row(formatted.as_ref()),
             Output::Text(file, buffer) => write_text_export_row(
                 file,
                 &self.format,
@@ -115,6 +131,7 @@ impl<'a> QueryResultExportWriter<'a> {
             self.set_columns(&[], &[], &[])?;
         }
         match self.output {
+            Output::Receiver(_) => Ok(()),
             Output::Text(mut file, _) => file.flush().map_err(|e| format!("Failed to flush text export file: {e}")),
             Output::Json(writer) => writer.finish(),
             Output::Sql(writer) => (*writer).finish(),

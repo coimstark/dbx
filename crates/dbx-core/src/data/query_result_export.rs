@@ -1313,12 +1313,76 @@ pub async fn export_query_result_core_with_completion(
     export_query_result_with_cleanup(state, request, cancel_token, on_progress, true, None, None).await
 }
 
+/// Takes the rows of a query one after the other, for callers that do not want one of the files here.
+/// An error stops the statement.
+pub trait RowReceiver: Sync {
+    fn columns(&self, names: &[String], types: &[String]) -> Result<(), String>;
+    fn row(&self, row: &[Value]) -> Result<(), String>;
+}
+
+/// Where the rows go.
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    /// `file_path`, which is only replaced by a complete export.
+    File,
+    /// `file_path`, which the caller owns.
+    StagedFile,
+    Receiver(&'a dyn RowReceiver),
+}
+
+impl Destination<'_> {
+    fn is_externally_staged(self) -> bool {
+        !matches!(self, Self::File)
+    }
+}
+
+/// Reads every row of a query as the exports do, with the cursor or the stream of its driver, and
+/// hands them over. `file_path` and what concerns the form of a file have no meaning here.
+/// Cancelling is reported as the last progress, like in [`export_query_result_core`].
+pub async fn read_query_result(
+    state: &AppState,
+    request: &QueryResultExportRequest,
+    cancel_token: Option<CancellationToken>,
+    on_progress: impl Fn(TableExportProgress),
+    receiver: &dyn RowReceiver,
+) -> Result<(), String> {
+    let destination = Destination::Receiver(receiver);
+    let run = export_query_result_to(state, request, cancel_token, on_progress, true, destination, None, None);
+    let completion = run.await;
+    completion.result.and(completion.cleanup)
+}
+
 pub async fn export_query_result_with_cleanup(
     state: &AppState,
     request: &QueryResultExportRequest,
     cancel_token: Option<CancellationToken>,
     on_progress: impl Fn(TableExportProgress),
     report_completion: bool,
+    source: Option<MySqlExportSource<'_>>,
+    xlsx_font_family: Option<&str>,
+) -> crate::table_export::ExportCompletion {
+    let destination = if report_completion { Destination::StagedFile } else { Destination::File };
+    export_query_result_to(
+        state,
+        request,
+        cancel_token,
+        on_progress,
+        report_completion,
+        destination,
+        source,
+        xlsx_font_family,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_query_result_to(
+    state: &AppState,
+    request: &QueryResultExportRequest,
+    cancel_token: Option<CancellationToken>,
+    on_progress: impl Fn(TableExportProgress),
+    report_completion: bool,
+    destination: Destination<'_>,
     source: Option<MySqlExportSource<'_>>,
     xlsx_font_family: Option<&str>,
 ) -> crate::table_export::ExportCompletion {
@@ -1364,7 +1428,7 @@ pub async fn export_query_result_with_cleanup(
         cancel_token,
         &on_progress,
         &mut session_id,
-        report_completion,
+        destination,
         &mut duckdb_snapshot,
         source,
         xlsx_font_family,
@@ -1498,7 +1562,7 @@ async fn export_query_result_core_inner(
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     session_id: &mut Option<String>,
-    externally_staged: bool,
+    destination: Destination<'_>,
     duckdb_snapshot: &mut Option<DuckDbExportSnapshot>,
     source: Option<MySqlExportSource<'_>>,
     xlsx_font_family: Option<&str>,
@@ -1560,7 +1624,7 @@ async fn export_query_result_core_inner(
                 request,
                 cancel_token.clone(),
                 on_progress,
-                externally_staged,
+                destination,
                 xlsx_font_family,
             )
             .await?
@@ -1573,7 +1637,20 @@ async fn export_query_result_core_inner(
             request,
             cancel_token.clone(),
             on_progress,
-            externally_staged,
+            destination,
+            xlsx_font_family,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+
+        if try_export_tibero_query_result_stream(
+            state,
+            request,
+            cancel_token.clone(),
+            on_progress,
+            destination,
             xlsx_font_family,
         )
         .await?
@@ -1589,7 +1666,7 @@ async fn export_query_result_core_inner(
             &format,
             cancel_token.clone(),
             on_progress,
-            externally_staged,
+            destination,
             source,
             xlsx_font_family,
         )
@@ -1605,7 +1682,7 @@ async fn export_query_result_core_inner(
             request,
             cancel_token.clone(),
             on_progress,
-            externally_staged,
+            destination,
             xlsx_font_family,
         )
         .await?
@@ -1656,7 +1733,7 @@ async fn export_query_result_core_inner(
         Box::pin(replay_maxcompute_export_setup(state, request, cancel_token.clone())).await?;
     }
 
-    let mut writer = QueryResultExportWriter::new(request, externally_staged)?;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
     loop {
         if cancel_token.as_ref().is_some_and(|token| token.is_cancelled())
             || is_export_cancelled(&request.export_id).await
@@ -1901,7 +1978,7 @@ async fn try_export_postgres_query_result_stream(
     request: &QueryResultExportRequest,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
-    externally_staged: bool,
+    destination: Destination<'_>,
     xlsx_font_family: Option<&str>,
 ) -> Result<bool, String> {
     if request.use_agent_cursor
@@ -1937,7 +2014,7 @@ async fn try_export_postgres_query_result_stream(
     let mut rows_exported = 0_u64;
     let mut last_progress_rows = 0_u64;
     let mut last_progress_at = Instant::now();
-    let mut writer = QueryResultExportWriter::new(request, externally_staged)?;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
     let budget = operation_budget_for_pool_key(state, &pool_key, query_export_timeout(request.timeout_secs)).await;
     let cancel_context = state.get_postgres_cancel_context(&pool_key).await;
 
@@ -2011,7 +2088,7 @@ async fn try_export_mysql_query_result_stream(
     format: &str,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
-    externally_staged: bool,
+    destination: Destination<'_>,
     source: Option<MySqlExportSource<'_>>,
     xlsx_font_family: Option<&str>,
 ) -> Result<bool, String> {
@@ -2091,7 +2168,7 @@ async fn try_export_mysql_query_result_stream(
     let mut rows_exported = 0_u64;
     let mut last_progress_rows = 0_u64;
     let mut last_progress_at = Instant::now();
-    let mut writer = QueryResultExportWriter::new(request, externally_staged)?;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
     let query_timeout = query_export_timeout(request.timeout_secs);
     let operation_budget = operation_budget_for_pool_key(state, &pool_key, query_timeout).await;
     let mut conn = if borrowed_identity.is_some() {
@@ -2334,7 +2411,7 @@ async fn try_export_clickhouse_query_result_stream(
     request: &QueryResultExportRequest,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
-    externally_staged: bool,
+    destination: Destination<'_>,
     xlsx_font_family: Option<&str>,
 ) -> Result<bool, String> {
     if request.database_type != DatabaseType::ClickHouse
@@ -2379,7 +2456,7 @@ async fn try_export_clickhouse_query_result_stream(
     let mut rows_exported = 0_u64;
     let mut last_progress_rows = 0_u64;
     let mut last_progress_at = Instant::now();
-    let mut writer = QueryResultExportWriter::new(request, externally_staged)?;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
     let query_timeout = query_export_timeout(request.timeout_secs);
     let clickhouse_database = if database.is_empty() { "default" } else { database };
 
@@ -2458,7 +2535,7 @@ async fn try_export_sqlserver_query_result_stream(
     request: &QueryResultExportRequest,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
-    externally_staged: bool,
+    destination: Destination<'_>,
     xlsx_font_family: Option<&str>,
 ) -> Result<bool, String> {
     if request.database_type != DatabaseType::SqlServer || request.use_agent_cursor {
@@ -2484,7 +2561,7 @@ async fn try_export_sqlserver_query_result_stream(
     let mut last_progress_rows = 0_u64;
     let mut last_progress_at = Instant::now();
     let progress_row_interval = request.page_size.max(1) as u64;
-    let mut writer = QueryResultExportWriter::new(request, externally_staged)?;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
     let query_timeout = query_export_timeout(request.timeout_secs);
 
     let mut client = match cancel_token.as_ref() {
@@ -2577,10 +2654,141 @@ async fn try_export_sqlserver_query_result_stream(
     Ok(true)
 }
 
+/// Pages of a query without an order may repeat and leave out rows, so one cursor reads them all.
+async fn try_export_tibero_query_result_stream(
+    state: &AppState,
+    request: &QueryResultExportRequest,
+    cancel_token: Option<CancellationToken>,
+    on_progress: &impl Fn(TableExportProgress),
+    destination: Destination<'_>,
+    xlsx_font_family: Option<&str>,
+) -> Result<bool, String> {
+    if request.database_type != DatabaseType::Tibero {
+        return Ok(false);
+    }
+
+    let pool_key = state.get_or_create_pool(&request.connection_id, Some(&request.database)).await?;
+    let pool_handle = state.pool_handle(&pool_key).await;
+    let Some(client) = pool_handle.as_ref().and_then(|pool| match pool {
+        PoolKind::Tibero(client) => Some(client.clone()),
+        _ => None,
+    }) else {
+        return Ok(false);
+    };
+
+    let client = client.in_schema(request.schema.as_deref());
+    if let Some(execution_id) = request.execution_id.as_deref() {
+        state.running_queries.set_pool_key(execution_id, pool_key);
+    }
+
+    let row_limit = effective_row_limit(request);
+    let stream_row_limit = row_limit;
+    let mut rows_exported = 0_u64;
+    let mut last_progress_rows = 0_u64;
+    let mut last_progress_at = Instant::now();
+    let progress_row_interval = request.page_size.max(1) as u64;
+    let mut writer = QueryResultExportWriter::new(request, destination)?;
+    let query_timeout = query_export_timeout(request.timeout_secs);
+
+    let progress_clock = Arc::new(StreamProgressClock::new());
+    let progress_clock_for_stream = progress_clock.clone();
+    let stream_future = crate::db::tibero::stream_first_result_set(
+        &client,
+        &request.sql,
+        stream_row_limit,
+        cancel_token.clone(),
+        |item| {
+            match item {
+                crate::db::tibero::TiberoStreamItem::Columns { columns: stream_columns, column_types } => {
+                    writer.set_columns(&stream_columns, &column_types, &[])?;
+                }
+                crate::db::tibero::TiberoStreamItem::Row(row) => {
+                    writer.write_row(&row, None, None)?;
+                    rows_exported += 1;
+                    let now = Instant::now();
+                    if should_emit_stream_progress(
+                        rows_exported,
+                        last_progress_rows,
+                        progress_row_interval,
+                        now.duration_since(last_progress_at),
+                    ) {
+                        on_progress(progress(request, rows_exported, ExportStatus::Running, None));
+                        last_progress_rows = rows_exported;
+                        last_progress_at = now;
+                    }
+                }
+            }
+            // Mark only after the row is fully written so local XLSX work never consumes
+            // the next database inactivity window.
+            progress_clock_for_stream.mark();
+            Ok(())
+        },
+    );
+    let stream_result = await_stream_with_progress_timeout(
+        stream_future,
+        query_timeout,
+        progress_clock,
+        cancel_token.as_ref(),
+        format!("Query timed out after {} seconds", query_timeout.map_or(0, |timeout| timeout.as_secs())),
+    )
+    .await;
+
+    if let Err(error) = stream_result {
+        let export_cancelled = is_export_cancelled(&request.export_id).await;
+        if stream_export_was_cancelled(
+            &error,
+            cancel_token.as_ref().is_some_and(|token| token.is_cancelled()),
+            export_cancelled,
+        ) {
+            on_progress(progress(
+                request,
+                rows_exported,
+                ExportStatus::Cancelled,
+                Some("Export cancelled".to_string()),
+            ));
+            return Ok(true);
+        }
+        return Err(error);
+    }
+
+    if rows_exported != last_progress_rows {
+        on_progress(progress(request, rows_exported, ExportStatus::Running, None));
+    }
+    on_progress(progress(request, rows_exported, ExportStatus::Writing, None));
+    writer.finish(xlsx_font_family)?;
+    on_progress(progress(request, rows_exported, ExportStatus::Done, None));
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_receiver_gets_the_rows_and_no_file_is_made() {
+        #[derive(Default)]
+        struct Kept(std::sync::Mutex<Vec<Vec<Value>>>);
+        impl RowReceiver for Kept {
+            fn columns(&self, names: &[String], _: &[String]) -> Result<(), String> {
+                self.row(&names.iter().map(|name| json!(name)).collect::<Vec<_>>())
+            }
+            fn row(&self, row: &[Value]) -> Result<(), String> {
+                self.0.lock().unwrap().push(row.to_vec());
+                Ok(())
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let mut req = request("json", None, None);
+        req.file_path = folder.path().join("none").to_string_lossy().into_owned();
+        let kept = Kept::default();
+        let mut writer = QueryResultExportWriter::new(&req, Destination::Receiver(&kept)).unwrap();
+        writer.set_columns(&["id".to_string()], &["int8".to_string()], &[]).unwrap();
+        writer.write_row(&[json!(7)], None, None).unwrap();
+        writer.finish(None).unwrap();
+        assert_eq!(*kept.0.lock().unwrap(), [[json!("id")], [json!(7)]]);
+        assert!(!Path::new(&req.file_path).exists());
+    }
 
     #[test]
     fn mysql_export_token_requires_a_source_session_id() {
@@ -2940,7 +3148,7 @@ mod tests {
             req.file_path = dir.path().join(format!("result.{format}")).to_string_lossy().into_owned();
             req.database_type = DatabaseType::Postgres;
             req.export_table_name = Some("items".into());
-            let mut writer = QueryResultExportWriter::new(&req, false).unwrap();
+            let mut writer = QueryResultExportWriter::new(&req, Destination::File).unwrap();
             writer.set_columns(&columns, &types, &[]).unwrap();
             for row in &rows {
                 writer.write_row(row, None, None).unwrap();
@@ -3018,7 +3226,7 @@ mod tests {
                 req.export_table_name = Some("items".into());
                 req.export_column_types = Some(vec![Some("timestamp".into())]);
                 req.date_time_format = Some("YYYY/MM/DD HH:mm:ss".into());
-                let mut writer = QueryResultExportWriter::new(&req, false).unwrap();
+                let mut writer = QueryResultExportWriter::new(&req, Destination::File).unwrap();
                 writer.set_columns(&columns, &source_types, &[]).unwrap();
                 writer.write_row(&row, paged.then_some(effective_types.as_slice()), None).unwrap();
                 writer.finish(None).unwrap();
@@ -3902,7 +4110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut req = request("json", None, None);
         req.file_path = dir.path().join("rows.json").to_string_lossy().into_owned();
-        let mut writer = QueryResultExportWriter::new(&req, false).unwrap();
+        let mut writer = QueryResultExportWriter::new(&req, Destination::File).unwrap();
         writer.set_columns(&["a".into(), "b".into(), "a".into()], &[], &[]).unwrap();
         writer.write_row(&[json!(1), json!({"x": [2]}), json!(3)], None, None).unwrap();
         writer.write_row(&[json!(4)], None, None).unwrap();
